@@ -1,0 +1,1643 @@
+use std::sync::Arc;
+
+use anyhow::{Context as _, Result, anyhow, ensure};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use credentials_provider::CredentialsProvider;
+use futures::{
+    AsyncReadExt as _, FutureExt as _, StreamExt as _,
+    channel::{mpsc, oneshot},
+    future::{BoxFuture, Shared},
+    stream,
+};
+use gpui::{App, AppContext, AsyncApp, Context, Entity, SharedString, Task, Window};
+use http_client::{AsyncBody, CustomHeaders, HttpClient, Request, http::HeaderValue};
+use language_model::{
+    AuthenticateError, IconOrSvg, InlineDescription, InlineProviderSettings, LanguageModel,
+    LanguageModelClient, LanguageModelCompletionError, LanguageModelCompletionStream,
+    LanguageModelEffortLevel, LanguageModelId, LanguageModelName, LanguageModelProvider,
+    LanguageModelProviderId, LanguageModelProviderName, LanguageModelProviderState,
+    LanguageModelRequest, LanguageModelToolChoiceSupport, ModelRateLimiters,
+    PromptCompactionStrategy, ProviderErrorCategory, ProviderSettingsView, VNC_PROVIDER_ID,
+    VNC_PROVIDER_NAME, chat_completion::ChatCompletionEventMapper, unavailable_error,
+};
+use oauth_callback_server::OAuthCallbackParams;
+use open_ai::{
+    ReasoningEffort,
+    completion::{ChatCompletionMaxTokensParameter, into_open_ai},
+};
+use rand::{TryRngCore as _, rngs::OsRng};
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+use ui::prelude::*;
+use url::Url;
+
+const API: &str = "https://vncheater.com/api/ai";
+const CLIENT_ID: &str = "vncheater-ide";
+static CREDENTIAL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let profile = Sha256::digest(paths::config_dir().as_os_str().as_encoded_bytes());
+    format!(
+        "deepseek-focus://vncheater/oauth/{}",
+        URL_SAFE_NO_PAD.encode(profile)
+    )
+});
+
+struct Login {
+    verifier: String,
+    state: String,
+}
+
+impl Login {
+    fn new() -> Result<Self> {
+        let mut verifier = [0; 64];
+        let mut state = [0; 32];
+        OsRng.try_fill_bytes(&mut verifier)?;
+        OsRng.try_fill_bytes(&mut state)?;
+        Ok(Self {
+            verifier: URL_SAFE_NO_PAD.encode(verifier),
+            state: URL_SAFE_NO_PAD.encode(state),
+        })
+    }
+
+    fn authorize_url(&self, redirect_uri: &str) -> Result<Url> {
+        let mut url = Url::parse("https://vncheater.com/oauth/ai/authorize")?;
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(self.verifier.as_bytes()));
+        url.query_pairs_mut()
+            .append_pair("client_id", CLIENT_ID)
+            .append_pair("response_type", "code")
+            .append_pair("redirect_uri", redirect_uri)
+            .append_pair("scope", "ai:models ai:chat")
+            .append_pair("state", &self.state)
+            .append_pair("code_challenge", &challenge)
+            .append_pair("code_challenge_method", "S256")
+            .append_pair(
+                "device_name",
+                &format!("DeepSeek Focus ({})", std::env::consts::OS),
+            );
+        Ok(url)
+    }
+
+    async fn exchange(
+        self,
+        client: &dyn HttpClient,
+        redirect_uri: &str,
+        callback: OAuthCallbackParams,
+    ) -> Result<Arc<str>> {
+        ensure!(
+            callback.state == self.state,
+            "VNCheater sign-in state mismatch. Please try again."
+        );
+        ensure!(!callback.code.is_empty(), "Missing authorization code.");
+        let body = json!({
+            "grant_type": "authorization_code",
+            "client_id": CLIENT_ID,
+            "code": callback.code,
+            "code_verifier": self.verifier,
+            "redirect_uri": redirect_uri,
+        });
+        let response = request(client, "oauth/token", None, Some(body)).await?;
+        let token = response["access_token"]
+            .as_str()
+            .context("Missing VNCheater session token.")?;
+        validate_token(token)?;
+        Ok(token.into())
+    }
+}
+
+fn validate_token(token: &str) -> Result<()> {
+    ensure!(
+        token.starts_with("vnc_ais_")
+            && token.len() > 8
+            && token
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')),
+        "Invalid VNCheater session. Please sign in again."
+    );
+    Ok(())
+}
+
+#[derive(Debug)]
+struct ApiError {
+    status: u16,
+    revoked: bool,
+    suspended: bool,
+    retry_after: Option<std::time::Duration>,
+    message: String,
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ApiError {}
+
+impl ApiError {
+    fn new(status: u16, body: &[u8], retry_after: Option<&HeaderValue>) -> Self {
+        let envelope = serde_json::from_slice::<Value>(body).unwrap_or_default();
+        let code = envelope["error"]["code"].as_str().unwrap_or_default();
+        let revoked = status == 401
+            || (status == 403
+                && matches!(
+                    code,
+                    "ai_access_revoked"
+                        | "account_inactive"
+                        | "session_revoked"
+                        | "session_expired"
+                ));
+        let retry_after = retry_after.and_then(|value| value.to_str().ok()?.parse::<u64>().ok());
+        let message = match status {
+            400 if code == "invalid_grant" => "Authorization expired. Please sign in again.".into(),
+            401 => "VNCheater session expired. Please sign in again.".into(),
+            402 => "VNCheater spending limit reached. Contact your administrator.".into(),
+            403 if code == "ai_suspended" => "VNCheater AI access is suspended.".into(),
+            403 => "VNCheater AI access denied. Check your account permissions.".into(),
+            429 => match retry_after {
+                Some(seconds) => format!("Too many requests. Retry in {seconds} seconds."),
+                None => "Too many requests. Please retry later.".into(),
+            },
+            502 | 503 => "VNCheater is temporarily unavailable. Please retry later.".into(),
+            _ => format!("VNCheater request failed (HTTP {status})."),
+        };
+        Self {
+            status,
+            revoked,
+            suspended: status == 403 && code == "ai_suspended",
+            retry_after: retry_after
+                .filter(|_| matches!(status, 429 | 502 | 503))
+                .map(std::time::Duration::from_secs),
+            message,
+        }
+    }
+}
+
+async fn request(
+    client: &dyn HttpClient,
+    path: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> Result<Value> {
+    let mut builder = Request::builder()
+        .method(if body.is_some() { "POST" } else { "GET" })
+        .uri(format!("{API}/{path}"))
+        .header("Accept", "application/json");
+    if let Some(token) = token {
+        let mut value = HeaderValue::from_str(&format!("Bearer {token}"))?;
+        value.set_sensitive(true);
+        builder = builder.header("Authorization", value);
+    }
+    let body = if let Some(body) = body {
+        builder = builder.header("Content-Type", "application/json");
+        AsyncBody::from(serde_json::to_vec(&body)?)
+    } else {
+        AsyncBody::default()
+    };
+    let mut response = client
+        .send(builder.body(body)?)
+        .await
+        .context("Cannot reach VNCheater.")?;
+    let mut bytes = Vec::new();
+    response
+        .body_mut()
+        .take(8 * 1024 * 1024)
+        .read_to_end(&mut bytes)
+        .await?;
+    if !response.status().is_success() {
+        return Err(ApiError::new(
+            response.status().as_u16(),
+            &bytes,
+            response.headers().get("retry-after"),
+        )
+        .into());
+    }
+    serde_json::from_slice(&bytes).context("Unexpected VNCheater response.")
+}
+
+#[derive(Clone)]
+struct Model {
+    language_model: LanguageModel,
+    parallel_tools: bool,
+}
+
+fn limit(metadata: &Value, keys: &[&str]) -> Option<u64> {
+    keys.iter().find_map(|key| {
+        [metadata, &metadata["limits"], &metadata["capabilities"]]
+            .iter()
+            .find_map(|source| {
+                source[key]
+                    .as_u64()
+                    .or_else(|| source[key].as_str()?.parse().ok())
+                    .filter(|value| *value > 0)
+            })
+    })
+}
+
+const CONTEXT_KEYS: &[&str] = &[
+    "context_window",
+    "context_length",
+    "max_context_tokens",
+    "max_token_count",
+    "max_tokens",
+    "max_input_tokens",
+    "input_token_limit",
+];
+const OUTPUT_KEYS: &[&str] = &[
+    "max_output_tokens",
+    "max_completion_tokens",
+    "output_token_limit",
+];
+
+impl Model {
+    fn parse(id: &str, metadata: &Value) -> Self {
+        let known = open_ai::Model::from_id(id).ok();
+        let context = limit(metadata, CONTEXT_KEYS)
+            .or_else(|| known.as_ref().map(open_ai::Model::max_token_count))
+            .unwrap_or(32_768);
+        let input = limit(metadata, &["max_input_tokens", "input_token_limit"])
+            .unwrap_or(context)
+            .min(context);
+        let output = limit(metadata, OUTPUT_KEYS)
+            .or_else(|| known.as_ref().and_then(open_ai::Model::max_output_tokens))
+            .map(|size| size.min(context));
+        let capability = |keys: &[&str]| {
+            keys.iter().find_map(|key| {
+                metadata[key]
+                    .as_bool()
+                    .or_else(|| metadata["capabilities"][key].as_bool())
+            })
+        };
+        let tools =
+            capability(&["supports_tools", "tools", "supports_function_calling"]).unwrap_or(true);
+        let images = capability(&["supports_images", "images", "vision", "supports_vision"])
+            .or_else(|| {
+                metadata["input_modalities"]
+                    .as_array()
+                    .map(|values| values.iter().any(|value| value == "image"))
+            })
+            .unwrap_or(known.is_some());
+        let levels = metadata["supported_reasoning_levels"]
+            .as_array()
+            .or_else(|| metadata["supported_reasoning_efforts"].as_array())
+            .or_else(|| metadata["capabilities"]["supported_reasoning_levels"].as_array());
+        let supported = ReasoningEffort::OPENAI_COMPATIBLE_SELECTABLE
+            .into_iter()
+            .filter(|effort| {
+                if let Some(levels) = levels {
+                    return levels.iter().any(|level| {
+                        level.as_str().or_else(|| level["effort"].as_str()) == Some(effort.value())
+                    });
+                }
+                if let Some(enabled) =
+                    capability(&["supports_reasoning", "reasoning", "supports_thinking"])
+                {
+                    return enabled;
+                }
+                known
+                    .as_ref()
+                    .is_some_and(|model| model.supported_reasoning_efforts().contains(effort))
+            })
+            .collect::<Vec<_>>();
+        let default = metadata["default_reasoning_level"]
+            .as_str()
+            .or_else(|| metadata["default_reasoning_effort"].as_str())
+            .unwrap_or("medium");
+        let default = supported
+            .iter()
+            .find(|effort| effort.value() == default)
+            .or_else(|| supported.first());
+        let effort_levels = supported
+            .iter()
+            .map(|effort| LanguageModelEffortLevel {
+                name: effort.label().into(),
+                value: effort.value().into(),
+                is_default: Some(effort) == default,
+                supports_disabling_thinking: None,
+            })
+            .collect::<Vec<_>>();
+        let display = metadata["display_name"]
+            .as_str()
+            .or_else(|| metadata["name"].as_str())
+            .unwrap_or(id);
+        Self {
+            parallel_tools: tools
+                && capability(&["parallel_tool_calls", "supports_parallel_tool_calls"])
+                    .unwrap_or(false),
+            language_model: LanguageModel {
+                supports_tools: tools,
+                supports_images: images,
+                supports_streaming_tools: tools,
+                supports_split_token_display: true,
+                supports_thinking: !effort_levels.is_empty(),
+                supported_effort_levels: effort_levels.into(),
+                tool_choice_support: LanguageModelToolChoiceSupport {
+                    auto: tools,
+                    any: tools,
+                    none: true,
+                },
+                prompt_compaction_strategy: PromptCompactionStrategy::RebuildPrompt,
+                max_input_tokens: input,
+                max_output_tokens: output,
+                ..LanguageModel::new(
+                    LanguageModelId::from(id.to_owned()),
+                    LanguageModelName::from(display.to_owned()),
+                    VNC_PROVIDER_ID,
+                    VNC_PROVIDER_NAME,
+                    format!("vncheater/{id}"),
+                    context,
+                )
+            },
+        }
+    }
+
+    fn chat_request(&self, mut request: LanguageModelRequest) -> Result<open_ai::Request> {
+        let model = &self.language_model;
+        let effort = if request.thinking_allowed {
+            model
+                .supported_effort_levels
+                .iter()
+                .find(|level| Some(level.value.as_ref()) == request.thinking_effort.as_deref())
+                .or_else(|| {
+                    model
+                        .supported_effort_levels
+                        .iter()
+                        .find(|level| level.is_default)
+                })
+                .and_then(|level| level.value.parse::<ReasoningEffort>().ok())
+        } else {
+            None
+        };
+        request.speed = None;
+        into_open_ai(
+            request,
+            &model.id.0,
+            self.parallel_tools,
+            true,
+            model.max_output_tokens,
+            ChatCompletionMaxTokensParameter::MaxCompletionTokens,
+            effort,
+            false,
+        )
+    }
+}
+
+async fn model_details(
+    client: &dyn HttpClient,
+    token: &str,
+    id: String,
+    mut metadata: Value,
+) -> Result<Model> {
+    if (limit(&metadata, CONTEXT_KEYS).is_none() || limit(&metadata, OUTPUT_KEYS).is_none())
+        && !matches!(id.as_str(), "." | "..")
+    {
+        let mut url = Url::parse(&format!("{API}/v1/models"))?;
+        url.path_segments_mut()
+            .map_err(|_| anyhow!("Invalid model URL."))?
+            .push(&id);
+        let path = url
+            .as_str()
+            .strip_prefix(API)
+            .context("Invalid model path.")?
+            .trim_start_matches('/');
+        match request(client, path, Some(token), None).await {
+            Ok(details) => {
+                let details = details["data"]
+                    .as_object()
+                    .or_else(|| details["model"].as_object())
+                    .or_else(|| details.as_object());
+                if let (Some(metadata), Some(details)) = (metadata.as_object_mut(), details) {
+                    for (key, value) in details {
+                        if value.is_null() {
+                            continue;
+                        }
+                        if let Some(previous) = metadata.get_mut(key).and_then(Value::as_object_mut)
+                            && let Some(fields) = value.as_object()
+                        {
+                            previous.extend(fields.clone());
+                        } else {
+                            metadata.insert(key.clone(), value.clone());
+                        }
+                    }
+                }
+            }
+            Err(error)
+                if error
+                    .downcast_ref::<ApiError>()
+                    .is_some_and(|error| matches!(error.status, 401 | 403)) =>
+            {
+                return Err(error);
+            }
+            Err(error) => {
+                log::debug!("VNCheater model details unavailable, using catalog metadata: {error}");
+            }
+        }
+    }
+    Ok(Model::parse(&id, &metadata))
+}
+
+async fn catalog(client: &dyn HttpClient, token: &str) -> Result<Vec<Model>> {
+    let mut entries = Vec::new();
+    let mut ids = collections::HashSet::default();
+    let mut path = "v1/models".to_owned();
+    let mut preferred = None;
+    loop {
+        let page = request(client, &path, Some(token), None).await?;
+        let items = page["data"]
+            .as_array()
+            .or_else(|| page["models"].as_array())
+            .or_else(|| page.as_array())
+            .context("Invalid VNCheater model list.")?;
+        preferred = preferred.or_else(|| page["default_model"].as_str().map(str::to_owned));
+        let previous_count = entries.len();
+        for item in items {
+            let Some(id) = item["id"]
+                .as_str()
+                .or_else(|| item["slug"].as_str())
+                .or_else(|| item.as_str())
+                .filter(|id| !id.trim().is_empty())
+            else {
+                continue;
+            };
+            if ids.insert(id.to_owned()) {
+                if item["is_default"] == true && preferred.is_none() {
+                    preferred = Some(id.to_owned());
+                }
+                entries.push((
+                    id.to_owned(),
+                    if item.is_object() {
+                        item.clone()
+                    } else {
+                        json!({})
+                    },
+                ));
+            }
+        }
+        if page["has_more"] != true {
+            break;
+        }
+        ensure!(
+            entries.len() > previous_count,
+            "VNCheater returned a repeated page of models."
+        );
+        let cursor = page["last_id"]
+            .as_str()
+            .or_else(|| entries.last().map(|(id, _)| id.as_str()))
+            .context("Missing model page cursor.")?;
+        path = format!(
+            "v1/models?{}",
+            url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("after", cursor)
+                .finish()
+        );
+    }
+    let mut models: Vec<Model> = futures::TryStreamExt::try_collect(
+        stream::iter(entries)
+            .map(|(id, metadata)| model_details(client, token, id, metadata))
+            .buffered(4),
+    )
+    .await?;
+    models.sort_by_key(|model| {
+        (
+            Some(model.language_model.id.0.as_ref()) != preferred.as_deref(),
+            !model.language_model.supports_tools,
+        )
+    });
+    Ok(models)
+}
+
+fn account_summary(profile: &Value) -> String {
+    let user = &profile["user"];
+    let name = user["display_name"]
+        .as_str()
+        .or_else(|| user["username"].as_str())
+        .unwrap_or("VNCheater");
+    let usage = &profile["usage"];
+    let mut summary = name.to_string();
+    if let Some(tokens) = usage["monthly_tokens"].as_u64() {
+        summary.push_str(&format!(" · {tokens} tokens this month"));
+    }
+    if let Some(cost) = usage["monthly_usd"].as_f64() {
+        summary.push_str(&format!(" · ${cost:.2}"));
+        if let Some(limit) = usage["monthly_limit_usd"].as_f64() {
+            summary.push_str(&format!(" / ${limit:.2}"));
+        }
+    }
+    summary
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Operation {
+    Restore,
+    Login,
+    Refresh,
+    Logout,
+    Expired,
+    Suspended,
+}
+
+struct AccountTask {
+    // Waiters must not keep a cancelled browser flow or stale refresh alive.
+    _task: Task<()>,
+    finished: Shared<oneshot::Receiver<()>>,
+}
+
+pub struct State {
+    client: Arc<dyn HttpClient>,
+    credentials: Arc<dyn CredentialsProvider>,
+    session: Option<Arc<str>>,
+    models: Vec<Model>,
+    account: Option<SharedString>,
+    error: Option<SharedString>,
+    operation: Option<Operation>,
+    waiting_for_browser: bool,
+    task: Option<AccountTask>,
+}
+
+impl State {
+    fn clear(&mut self) {
+        self.session = None;
+        self.models.clear();
+        self.account = None;
+    }
+
+    fn run(&mut self, operation: Operation, cx: &mut Context<Self>) {
+        if let Some(pending) = self.operation
+            && !(pending == Operation::Refresh
+                && matches!(
+                    operation,
+                    Operation::Expired | Operation::Suspended | Operation::Logout
+                ))
+        {
+            return;
+        }
+        let client = self.client.clone();
+        let credentials = self.credentials.clone();
+        let current = self.session.clone();
+        if matches!(operation, Operation::Logout | Operation::Expired) {
+            self.clear();
+        }
+        self.error = None;
+        self.operation = Some(operation);
+        self.waiting_for_browser = operation == Operation::Login;
+        let (finished, receiver) = oneshot::channel();
+        let task = cx.spawn(async move |this, cx| {
+            let result: Result<()> = async {
+                let token = match operation {
+                    Operation::Login => {
+                        let login = Login::new()?;
+                        let (redirect_uri, callback) = oauth_callback_server::start_oauth_callback_server_with_state(login.state.clone())?;
+                        let url = login.authorize_url(&redirect_uri)?;
+                        cx.update(|cx| cx.open_url(url.as_str()));
+                        let callback = callback.await.context("Sign-in timed out. Please try again.")?
+                            .map_err(|_| anyhow!("VNCheater authorization was cancelled or rejected."))?;
+                        this.update(cx, |state, cx| {
+                            state.waiting_for_browser = false;
+                            cx.notify();
+                        })?;
+                        let token = login.exchange(client.as_ref(), &redirect_uri, callback).await?;
+                        if credentials.write_credentials(&CREDENTIAL, CLIENT_ID, token.as_bytes(), cx).await.is_err() {
+                            request(client.as_ref(), "oauth/revoke", Some(&token), Some(json!({}))).await
+                                .context("Could not store or revoke the new session. Revoke it in your VNCheater account.")?;
+                            anyhow::bail!("Cannot save the VNCheater session in system credentials.");
+                        }
+                        token
+                    }
+                    Operation::Restore => {
+                        let Some((_, bytes)) = language_model::read_credentials(credentials.as_ref(), &CREDENTIAL, cx).await? else {
+                            return Ok(());
+                        };
+                        let token = std::str::from_utf8(&bytes).context("Invalid stored session.")?;
+                        validate_token(token)?;
+                        Arc::from(token)
+                    }
+                    Operation::Refresh => current.context("Sign in to VNCheater first.")?,
+                    Operation::Logout => {
+                        let token = current.context("No VNCheater session.")?;
+                        let result = request(client.as_ref(), "oauth/revoke", Some(&token), Some(json!({}))).await;
+                        credentials.delete_credentials(&CREDENTIAL, cx).await.context("Cannot remove saved VNCheater credentials.")?;
+                        match result {
+                            Ok(response) => ensure!(response["revoked"] == true || response["ok"] == true, "Remote sign-out was not confirmed. Check your VNCheater sessions."),
+                            Err(error) if is_revoked(&error) => {}
+                            Err(_) => anyhow::bail!("Signed out locally. Remote revocation failed. Check your VNCheater sessions."),
+                        }
+                        return Ok(());
+                    }
+                    Operation::Expired => return Err(ApiError::new(401, &[], None).into()),
+                    Operation::Suspended => return Err(ApiError::new(403, br#"{"error":{"code":"ai_suspended"}}"#, None).into()),
+                };
+                this.update(cx, |state, _| state.session = Some(token.clone()))?;
+                let profile = request(client.as_ref(), "oauth/me", Some(&token), None).await?;
+                if profile["usage"]["is_suspended"] == true {
+                    return Err(ApiError::new(403, br#"{"error":{"code":"ai_suspended"}}"#, None).into());
+                }
+                let account = account_summary(&profile);
+                let models = catalog(client.as_ref(), &token).await?;
+                let empty = models.is_empty();
+                this.update(cx, |state, _| {
+                    state.account = Some(account.into());
+                    state.models = models;
+                })?;
+                ensure!(!empty, "No models are available for this VNCheater account.");
+                Ok(())
+            }.await;
+            let mut error = result.err().map(|error| {
+                let revoked = is_revoked(&error);
+                let blocked = revoked || error.downcast_ref::<ApiError>().is_some_and(|error| error.status == 403);
+                (revoked, blocked, error.to_string())
+            });
+            if let Some((true, _, message)) = &mut error {
+                if credentials.delete_credentials(&CREDENTIAL, cx).await.is_err() {
+                    message.push_str(" Failed to clear saved credentials.");
+                }
+            }
+            if let Err(error) = this.update(cx, |state, cx| {
+                if let Some((revoked, blocked, message)) = error {
+                    if revoked {
+                        state.clear();
+                    } else if blocked {
+                        state.models.clear();
+                    }
+                    state.error = Some(message.into());
+                }
+                state.task = None;
+                state.operation = None;
+                state.waiting_for_browser = false;
+                cx.notify();
+            }) {
+                log::debug!("VNCheater account view closed: {error}");
+            }
+            if finished.send(()).is_err() {
+                log::trace!("No pending VNCheater authentication waiters");
+            }
+        });
+        self.task = Some(AccountTask {
+            _task: task,
+            finished: receiver.shared(),
+        });
+        cx.notify();
+    }
+
+    fn cancel(&mut self, cx: &mut Context<Self>) {
+        if self.waiting_for_browser {
+            self.task = None;
+            self.operation = None;
+            self.waiting_for_browser = false;
+            cx.notify();
+        }
+    }
+}
+
+fn is_revoked(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<ApiError>()
+        .is_some_and(|error| error.revoked)
+}
+
+pub struct VncProvider {
+    state: Entity<State>,
+    invalidated: mpsc::UnboundedSender<(Arc<str>, Operation)>,
+    request_limiters: ModelRateLimiters,
+}
+
+impl VncProvider {
+    #[cfg(feature = "test-support")]
+    pub fn test(client: Arc<dyn HttpClient>, cx: &mut App) -> Self {
+        let credentials =
+            Arc::new(credentials_provider::test_support::FakeCredentialsProvider::default());
+        credentials
+            .state
+            .lock()
+            .keys
+            .insert(CREDENTIAL.to_string(), b"vnc_ais_test_session".to_vec());
+        Self::new(client, credentials, cx)
+    }
+
+    pub fn new(
+        client: Arc<dyn HttpClient>,
+        credentials: Arc<dyn CredentialsProvider>,
+        cx: &mut App,
+    ) -> Self {
+        let (invalidated, mut receiver) = mpsc::unbounded::<(Arc<str>, Operation)>();
+        let state = cx.new(|cx: &mut Context<State>| {
+            cx.spawn(async move |state, cx| {
+                while let Some((token, operation)) = receiver.next().await {
+                    if state
+                        .update(cx, |state, cx| {
+                            if state
+                                .session
+                                .as_ref()
+                                .is_some_and(|session| Arc::ptr_eq(&token, session))
+                            {
+                                state.run(operation, cx);
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+            State {
+                client,
+                credentials,
+                session: None,
+                models: Vec::new(),
+                account: None,
+                error: None,
+                operation: None,
+                waiting_for_browser: false,
+                task: None,
+            }
+        });
+        state.update(cx, |state, cx| state.run(Operation::Restore, cx));
+        Self {
+            state,
+            invalidated,
+            request_limiters: ModelRateLimiters::default(),
+        }
+    }
+}
+
+impl LanguageModelProviderState for VncProvider {
+    type ObservableEntity = State;
+    fn observable_entity(&self) -> Option<Entity<State>> {
+        Some(self.state.clone())
+    }
+}
+
+impl LanguageModelProvider for VncProvider {
+    fn id(&self) -> LanguageModelProviderId {
+        VNC_PROVIDER_ID
+    }
+    fn name(&self) -> LanguageModelProviderName {
+        VNC_PROVIDER_NAME
+    }
+    fn icon(&self) -> IconOrSvg {
+        IconOrSvg::Icon(IconName::AiDeepSeek)
+    }
+    fn default_model(&self, cx: &App) -> Option<LanguageModel> {
+        self.state
+            .read(cx)
+            .models
+            .first()
+            .map(|model| model.language_model.clone())
+    }
+    fn default_fast_model(&self, _cx: &App) -> Option<LanguageModel> {
+        None
+    }
+    fn provided_models(&self, cx: &App) -> Vec<LanguageModel> {
+        self.state
+            .read(cx)
+            .models
+            .iter()
+            .map(|model| model.language_model.clone())
+            .collect()
+    }
+    fn is_authenticated(&self, cx: &App) -> bool {
+        let state = self.state.read(cx);
+        state.session.is_some() && !state.models.is_empty()
+    }
+    fn authenticate(&self, cx: &mut App) -> Task<Result<(), AuthenticateError>> {
+        let state = self.state.clone();
+        let pending = state
+            .read(cx)
+            .task
+            .as_ref()
+            .map(|task| task.finished.clone());
+        cx.spawn(async move |cx| {
+            if let Some(finished) = pending
+                && finished.await.is_err()
+            {
+                return Err(AuthenticateError::CredentialsNotFound);
+            }
+            state.read_with(cx, |state, _| {
+                if !state.models.is_empty() {
+                    Ok(())
+                } else if let Some(error) = &state.error {
+                    Err(AuthenticateError::Other(anyhow!("{error}")))
+                } else {
+                    Err(AuthenticateError::CredentialsNotFound)
+                }
+            })
+        })
+    }
+    fn refresh_models(&self, cx: &mut App) {
+        self.state.update(cx, |state, cx| {
+            if state.session.is_some() {
+                state.run(Operation::Refresh, cx);
+            }
+        });
+    }
+    fn settings_view(&self, _: &mut App) -> Option<ProviderSettingsView> {
+        let state = self.state.clone();
+        Some(ProviderSettingsView::Inline(InlineProviderSettings {
+            title: Some("DeepSeek Focus".into()),
+            description: Some(InlineDescription::Text(
+                "Sign in through your browser to sync models and usage.".into(),
+            )),
+            create_view: Arc::new(move |_, cx| {
+                cx.new(|cx| {
+                    cx.observe(&state, |_, _, cx| cx.notify()).detach();
+                    AccountView {
+                        state: state.clone(),
+                    }
+                })
+                .into()
+            }),
+        }))
+    }
+    fn authentication_error_message(&self) -> SharedString {
+        "Sign in again under Settings > AI > LLM Providers > VNCheater.".into()
+    }
+    fn missing_credentials_error_message(&self) -> SharedString {
+        self.authentication_error_message()
+    }
+}
+
+impl LanguageModelClient for VncProvider {
+    fn stream_completion(
+        &self,
+        model: &LanguageModel,
+        request: LanguageModelRequest,
+        cx: &AsyncApp,
+    ) -> BoxFuture<'static, Result<LanguageModelCompletionStream, LanguageModelCompletionError>>
+    {
+        let config =
+            self.state.read_with(cx, |state, _| {
+                let token = state.session.clone().ok_or_else(|| {
+                    LanguageModelCompletionError::NoApiKey {
+                        provider: VNC_PROVIDER_NAME,
+                    }
+                })?;
+                let config = state
+                    .models
+                    .iter()
+                    .find(|item| item.language_model.id == model.id)
+                    .ok_or_else(|| unavailable_error(model))?;
+                Ok::<_, LanguageModelCompletionError>((
+                    state.client.clone(),
+                    token,
+                    config.chat_request(request)?,
+                ))
+            });
+        let invalidated = self.invalidated.clone();
+        let executor = cx.background_executor().clone();
+        let future = self
+            .request_limiters
+            .for_model(&model.id)
+            .stream(async move {
+                let (client, token, request) = config?;
+                let response = open_ai::stream_completion(
+                    client.as_ref(),
+                    "VNCheater",
+                    &format!("{API}/v1"),
+                    &token,
+                    request,
+                    &CustomHeaders::default(),
+                )
+                .await;
+                if let Err(open_ai::RequestError::HttpResponseError {
+                    status_code,
+                    body,
+                    headers,
+                    ..
+                }) = &response
+                {
+                    let error = ApiError::new(
+                        status_code.as_u16(),
+                        body.as_bytes(),
+                        headers.get("retry-after"),
+                    );
+                    let invalidation = if error.revoked {
+                        Some(Operation::Expired)
+                    } else if error.suspended {
+                        Some(Operation::Suspended)
+                    } else {
+                        None
+                    };
+                    if let Some(operation) = invalidation
+                        && invalidated.unbounded_send((token, operation)).is_err()
+                    {
+                        log::debug!("VNCheater session already closed");
+                    }
+                    if matches!(error.status, 401..=403 | 429 | 502 | 503) {
+                        let category = match error.status {
+                            401 => ProviderErrorCategory::Authentication,
+                            402 => ProviderErrorCategory::PaymentRequired,
+                            403 => ProviderErrorCategory::Permission,
+                            429 => ProviderErrorCategory::RateLimit,
+                            _ => ProviderErrorCategory::Overloaded,
+                        };
+                        return Err(LanguageModelCompletionError::from_provider_response(
+                            VNC_PROVIDER_NAME,
+                            Some(*status_code),
+                            None,
+                            error.message,
+                            error.retry_after,
+                            category,
+                        ));
+                    }
+                }
+                Ok(response?)
+            });
+        async move {
+            let mapper = ChatCompletionEventMapper::new();
+            Ok(language_model::stream_in_background(
+                mapper.map_stream(future.await?.boxed()).boxed(),
+                executor,
+            ))
+        }
+        .boxed()
+    }
+}
+
+struct AccountView {
+    state: Entity<State>,
+}
+
+impl Render for AccountView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let state = self.state.read(cx);
+        let button = |id: &'static str, label: &'static str, operation| {
+            let state = self.state.clone();
+            Button::new(id, label)
+                .style(ButtonStyle::Outlined)
+                .on_click(move |_, _, cx| {
+                    state.update(cx, |state, cx| state.run(operation, cx));
+                })
+        };
+        v_flex()
+            .debug_selector(|| "vnc-account".into())
+            .min_w_0()
+            .gap_2()
+            .when_some(state.account.clone(), |column, summary| {
+                column
+                    .child(Label::new(summary).size(LabelSize::Small))
+                    .child(
+                        Label::new(format!("{} models available", state.models.len()))
+                            .color(Color::Muted)
+                            .size(LabelSize::Small),
+                    )
+            })
+            .child(h_flex().flex_wrap().gap_2().map(|row| {
+                if let Some(operation) = state.operation {
+                    row.child(Label::new(match operation {
+                        Operation::Login if state.waiting_for_browser => "Waiting for browser…",
+                        Operation::Logout | Operation::Expired => "Signing out…",
+                        Operation::Suspended => "Checking account…",
+                        _ => "Syncing models…",
+                    }))
+                    .when(state.waiting_for_browser, |row| {
+                        let state = self.state.clone();
+                        row.child(
+                            Button::new("vnc-cancel", "Cancel").on_click(move |_, _, cx| {
+                                state.update(cx, |state, cx| state.cancel(cx));
+                            }),
+                        )
+                    })
+                    .when(operation == Operation::Refresh, |row| {
+                        row.child(button("vnc-logout", "Sign Out", Operation::Logout))
+                    })
+                } else if state.session.is_some() {
+                    row.child(button("vnc-refresh", "Refresh", Operation::Refresh))
+                        .child(button("vnc-logout", "Sign Out", Operation::Logout))
+                } else {
+                    row.child(button(
+                        "vnc-login",
+                        "Sign in with VNCheater",
+                        Operation::Login,
+                    ))
+                }
+            }))
+            .when_some(state.error.clone(), |column, error| {
+                column.child(Label::new(error).color(Color::Error).size(LabelSize::Small))
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use credentials_provider::test_support::FakeCredentialsProvider;
+    use gpui::TestAppContext;
+    use http_client::{FakeHttpClient, Response};
+    use language_model::LanguageModelCompletionEvent;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const TOKEN: &str = "vnc_ais_test_session";
+    const CALLBACK: &str = "http://127.0.0.1:41321/callback";
+
+    fn saved_session() -> Arc<FakeCredentialsProvider> {
+        let credentials = Arc::new(FakeCredentialsProvider::default());
+        credentials
+            .state
+            .lock()
+            .keys
+            .insert(CREDENTIAL.to_string(), TOKEN.as_bytes().to_vec());
+        credentials
+    }
+
+    #[test]
+    fn vnc_pkce_uses_fresh_state_and_s256() -> Result<()> {
+        let login = Login::new()?;
+        let other = Login::new()?;
+        assert_ne!(login.verifier, other.verifier);
+        assert_ne!(login.state, other.state);
+        let url = login.authorize_url(CALLBACK)?;
+        assert_eq!(url.host_str(), Some("vncheater.com"));
+        assert_eq!(url.path(), "/oauth/ai/authorize");
+        assert!(!url.as_str().contains(&login.verifier));
+        let query = url
+            .query_pairs()
+            .into_owned()
+            .collect::<collections::HashMap<_, _>>();
+        assert_eq!(
+            query.get("scope").map(String::as_str),
+            Some("ai:models ai:chat")
+        );
+        assert_eq!(
+            query.get("redirect_uri").map(String::as_str),
+            Some(CALLBACK)
+        );
+        assert_eq!(query.get("state"), Some(&login.state));
+        assert_eq!(
+            query.get("code_challenge_method").map(String::as_str),
+            Some("S256")
+        );
+        assert_eq!(
+            query.get("code_challenge"),
+            Some(&URL_SAFE_NO_PAD.encode(Sha256::digest(login.verifier.as_bytes())))
+        );
+        Ok(())
+    }
+
+    #[gpui::test]
+    async fn vnc_browser_callback_authenticates_and_syncs_models(cx: &mut TestAppContext) {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpStream;
+
+        let credentials = Arc::new(FakeCredentialsProvider::default());
+        let client = FakeHttpClient::create(|mut request| async move {
+            let body = match request.uri().path() {
+                "/api/ai/oauth/token" => {
+                    let mut bytes = Vec::new();
+                    request.body_mut().read_to_end(&mut bytes).await?;
+                    let body = serde_json::from_slice::<Value>(&bytes)?;
+                    assert_eq!(body["code"], "single-use-code");
+                    assert_eq!(body["client_id"], CLIENT_ID);
+                    assert!(
+                        body["redirect_uri"]
+                            .as_str()
+                            .is_some_and(|url| url.starts_with("http://127.0.0.1:"))
+                    );
+                    json!({"access_token": TOKEN})
+                }
+                "/api/ai/oauth/me" => json!({"user":{"username":"member"}}),
+                "/api/ai/v1/models" => {
+                    json!({"data":[{"id":"fast","max_tokens":8192,"max_output_tokens":1024},{"id":"custom"}]})
+                }
+                "/api/ai/v1/models/custom" => {
+                    return Ok(Response::builder().status(503).body(AsyncBody::default())?);
+                }
+                _ => anyhow::bail!("Unexpected OAuth request"),
+            };
+            Ok(Response::builder().body(AsyncBody::from(body.to_string()))?)
+        });
+        let provider = cx.update(|cx| VncProvider::new(client, credentials.clone(), cx));
+        cx.run_until_parked();
+        assert!(cx.opened_url().is_none());
+        // The real loopback listener can wake the GPUI task as soon as the browser connects.
+        cx.executor().allow_parking();
+        provider
+            .state
+            .update(cx, |state, cx| state.run(Operation::Login, cx));
+        cx.run_until_parked();
+        let url = Url::parse(&cx.opened_url().expect("browser URL")).expect("authorize URL");
+        let parameters = url
+            .query_pairs()
+            .into_owned()
+            .collect::<collections::HashMap<_, _>>();
+        let redirect =
+            Url::parse(parameters.get("redirect_uri").expect("redirect")).expect("loopback URL");
+        assert_eq!(redirect.host_str(), Some("127.0.0.1"));
+        assert_eq!(redirect.path(), "/callback");
+        let state = parameters.get("state").expect("state");
+        let port = redirect.port().expect("ephemeral port");
+        for path in [
+            "/favicon.ico".to_owned(),
+            "/callback?code=unrelated&state=wrong".to_owned(),
+            format!("/callback?code=duplicate&state={state}&state=wrong"),
+        ] {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect loopback");
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .expect("read timeout");
+            write!(
+                stream,
+                "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            )
+            .expect("send unrelated request");
+            let mut response = String::new();
+            stream.read_to_string(&mut response).expect("rejection");
+            assert!(response.starts_with("HTTP/1.1 400"));
+        }
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect loopback");
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .expect("read timeout");
+        write!(stream,"GET /callback?code=single-use-code&state={state} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").expect("send callback");
+        let mut response = String::new();
+        stream
+            .read_to_string(&mut response)
+            .expect("callback response");
+        assert!(response.starts_with("HTTP/1.1 200") && !response.contains(TOKEN));
+        cx.update(|cx| provider.authenticate(cx))
+            .await
+            .expect("authentication");
+        assert_eq!(
+            credentials
+                .state
+                .lock()
+                .keys
+                .get(CREDENTIAL.as_str())
+                .map(Vec::as_slice),
+            Some(TOKEN.as_bytes())
+        );
+        cx.read(|cx| {
+            let models = provider.provided_models(cx);
+            assert_eq!(models.len(), 2);
+            assert_eq!(
+                models.last().map(|model| model.max_token_count),
+                Some(32_768)
+            );
+            assert!(provider.is_authenticated(cx));
+        });
+    }
+
+    #[gpui::test]
+    async fn vnc_cancel_login_releases_authentication_waiters(cx: &mut TestAppContext) {
+        let credentials = Arc::new(FakeCredentialsProvider::default());
+        let client =
+            FakeHttpClient::create(|_| async { anyhow::bail!("Cancelled sign-in sent a request") });
+        let provider = cx.update(|cx| VncProvider::new(client, credentials.clone(), cx));
+        cx.run_until_parked();
+        provider
+            .state
+            .update(cx, |state, cx| state.run(Operation::Login, cx));
+        cx.run_until_parked();
+        let waiting = cx.update(|cx| provider.authenticate(cx));
+        provider.state.update(cx, |state, cx| state.cancel(cx));
+        cx.run_until_parked();
+        assert!(matches!(
+            waiting.await,
+            Err(AuthenticateError::CredentialsNotFound)
+        ));
+        assert!(credentials.state.lock().keys.is_empty());
+        assert!(
+            provider
+                .state
+                .read_with(cx, |state, _| state.operation.is_none())
+        );
+    }
+
+    #[gpui::test]
+    async fn vnc_oauth_exchange_validates_state_before_post() {
+        let invalid = Login::new().expect("login");
+        let unused =
+            FakeHttpClient::create(|_| async { panic!("state mismatch must not send the code") });
+        let result = invalid
+            .exchange(
+                unused.as_ref(),
+                CALLBACK,
+                OAuthCallbackParams {
+                    code: "one-use".into(),
+                    state: "wrong".into(),
+                },
+            )
+            .await;
+        assert!(result.is_err());
+        let login = Login::new().expect("login");
+        let state = login.state.clone();
+        let verifier = login.verifier.clone();
+        let client = FakeHttpClient::create(move |mut request| {
+            let verifier = verifier.clone();
+            async move {
+                assert_eq!(request.uri().to_string(), format!("{API}/oauth/token"));
+                assert_eq!(request.method(), "POST");
+                assert!(!request.headers().contains_key("authorization"));
+                let mut body = Vec::new();
+                request.body_mut().read_to_end(&mut body).await?;
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&body)?,
+                    json!({
+                        "grant_type":"authorization_code", "client_id":CLIENT_ID, "code":"one-use",
+                        "code_verifier":verifier, "redirect_uri":CALLBACK
+                    })
+                );
+                Ok(Response::builder().body(AsyncBody::from(
+                    json!({"access_token": TOKEN, "api_base_url": "https://ignore.invalid/"})
+                        .to_string(),
+                ))?)
+            }
+        });
+        let token = login
+            .exchange(
+                client.as_ref(),
+                CALLBACK,
+                OAuthCallbackParams {
+                    code: "one-use".into(),
+                    state,
+                },
+            )
+            .await
+            .expect("exchange");
+        assert_eq!(&*token, TOKEN);
+        assert!(validate_token("invalid").is_err());
+    }
+
+    #[test]
+    fn vnc_request_uses_metadata_and_filters_ultra() -> Result<()> {
+        let config = Model::parse(
+            "custom",
+            &json!({
+                "limits":{"context_window":64000,"max_input_tokens":60000,"max_output_tokens":4000},
+                "capabilities":{"tools":true, "images":true},
+                "supported_reasoning_levels":["low", {"effort":"medium"}, "ultra"]
+            }),
+        );
+        let model = &config.language_model;
+        assert!(
+            model.supports_tools && model.supports_images && model.supports_split_token_display
+        );
+        assert_eq!(
+            (
+                model.max_token_count,
+                model.max_input_tokens,
+                model.max_output_tokens
+            ),
+            (64000, 60000, Some(4000))
+        );
+        assert_eq!(model.supported_effort_levels.len(), 2);
+        let request = config.chat_request(LanguageModelRequest {
+            thread_id: Some("thread-1".into()),
+            thinking_allowed: true,
+            thinking_effort: Some("ultra".into()),
+            max_output_tokens: Some(99000),
+            ..Default::default()
+        })?;
+        assert_eq!(request.max_completion_tokens, Some(4000));
+        assert_eq!(request.prompt_cache_key.as_deref(), Some("thread-1"));
+        assert!(
+            request.stream
+                && request
+                    .stream_options
+                    .is_some_and(|options| options.include_usage)
+        );
+        assert_eq!(request.reasoning_effort, Some(ReasoningEffort::Medium));
+        let plain = Model::parse(
+            "plain",
+            &json!({"supports_tools":false,"supported_reasoning_levels":[]}),
+        );
+        assert!(!plain.language_model.supports_tools && !plain.language_model.supports_thinking);
+        assert_eq!(plain.language_model.max_output_tokens, None);
+        Ok(())
+    }
+
+    #[gpui::test]
+    async fn vnc_restores_pages_streams_usage_and_revokes(cx: &mut TestAppContext) {
+        let credentials = saved_session();
+        let revoked = Arc::new(AtomicBool::new(false));
+        let client = FakeHttpClient::create({
+            let revoked = revoked.clone();
+            move |request| {
+                let revoked = revoked.clone();
+                async move {
+                    assert_eq!(request.uri().host(), Some("vncheater.com"));
+                    assert_eq!(
+                        request
+                            .headers()
+                            .get("authorization")
+                            .and_then(|value| value.to_str().ok()),
+                        Some("Bearer vnc_ais_test_session")
+                    );
+                    let body = match request.uri().path() {
+                        "/api/ai/oauth/me" => {
+                            json!({"user":{"username":"member"},"usage":{"monthly_tokens":120,"monthly_usd":0.25}})
+                        }
+                        "/api/ai/v1/models" if request.uri().query() == Some("after=fast") => {
+                            json!({"data":[{"id":"main"},{"id":"fast"}]})
+                        }
+                        "/api/ai/v1/models" => {
+                            json!({"default_model":"main","data":[{"id":"fast","context_window":8192,"max_output_tokens":2048}],"has_more":true})
+                        }
+                        "/api/ai/v1/models/main" => {
+                            json!({"max_input_tokens":128000,"max_output_tokens":16000})
+                        }
+                        "/api/ai/oauth/revoke" => {
+                            assert_eq!(request.method(), "POST");
+                            revoked.store(true, Ordering::SeqCst);
+                            json!({"ok":true,"revoked":true})
+                        }
+                        "/api/ai/v1/chat/completions" => {
+                            return Ok(Response::builder().header("Content-Type","text/event-stream").body(AsyncBody::from(
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":80,\"completion_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":50},\"completion_tokens_details\":{\"reasoning_tokens\":6}}}\n\ndata: [DONE]\n\n"
+                            ))?);
+                        }
+                        _ => anyhow::bail!("unexpected route"),
+                    };
+                    Ok(Response::builder().body(AsyncBody::from(body.to_string()))?)
+                }
+            }
+        });
+        let provider = cx.update(|cx| VncProvider::new(client, credentials.clone(), cx));
+        let load = cx.update(|cx| provider.authenticate(cx));
+        cx.run_until_parked();
+        load.await.expect("restore VNCheater session");
+        let model = cx.update(|cx| {
+            assert_eq!(provider.provided_models(cx).len(), 2);
+            assert!(
+                provider
+                    .state
+                    .read(cx)
+                    .account
+                    .as_ref()
+                    .is_some_and(|value| value.contains("120 tokens"))
+            );
+            provider.default_model(cx).expect("default model")
+        });
+        assert_eq!(model.id.0.as_str(), "main");
+        assert_eq!(model.max_output_tokens, Some(16000));
+        let response = provider
+            .stream_completion(&model, LanguageModelRequest::default(), &cx.to_async())
+            .await
+            .expect("stream");
+        let events = response.collect::<Vec<_>>().await;
+        assert!(events.iter().any(|event| matches!(event, Ok(LanguageModelCompletionEvent::UsageUpdate(usage)) if usage.input_tokens == 30 && usage.cache_read_input_tokens == 50 && usage.output_tokens == 20)));
+        cx.update(|cx| {
+            provider
+                .state
+                .update(cx, |state, cx| state.run(Operation::Logout, cx))
+        });
+        cx.run_until_parked();
+        assert!(revoked.load(Ordering::SeqCst));
+        assert!(credentials.state.lock().keys.is_empty());
+        assert!(!cx.update(|cx| provider.is_authenticated(cx)));
+    }
+
+    #[gpui::test]
+    async fn vnc_chat_errors_invalidate_only_the_affected_session(cx: &mut TestAppContext) {
+        use ProviderErrorCategory::*;
+        for (status, code, category, retry) in [
+            (401, "session_expired", Authentication, None),
+            (403, "ai_access_revoked", Permission, None),
+            (403, "ai_suspended", Permission, None),
+            (402, "budget_exceeded", PaymentRequired, None),
+            (429, "rate_limit_exceeded", RateLimit, Some(17)),
+            (503, "upstream_timeout", Overloaded, Some(5)),
+        ] {
+            let credentials = saved_session();
+            let client = FakeHttpClient::create(move |request| async move {
+                let body = match request.uri().path() {
+                    "/api/ai/oauth/me" => json!({"user":{"username":"member"}}),
+                    "/api/ai/v1/models" => {
+                        json!({"data":[{"id":"main","max_tokens":8192,"max_output_tokens":512}]})
+                    }
+                    "/api/ai/v1/chat/completions" => {
+                        let mut response = Response::builder().status(status);
+                        if status == 429 {
+                            response = response.header("Retry-After", "17");
+                        }
+                        let body = json!({"error":{"code":code,"message":"Rejected"}});
+                        return Ok(response.body(AsyncBody::from(body.to_string()))?);
+                    }
+                    _ => anyhow::bail!("Unexpected request"),
+                };
+                Ok(Response::builder().body(AsyncBody::from(body.to_string()))?)
+            });
+            let provider = cx.update(|cx| VncProvider::new(client, credentials.clone(), cx));
+            cx.run_until_parked();
+            let model = cx.read(|cx| provider.default_model(cx)).expect("model");
+            let Err(error) = provider
+                .stream_completion(&model, LanguageModelRequest::default(), &cx.to_async())
+                .await
+            else {
+                panic!("The gateway returned {status}, expected a provider error");
+            };
+            assert_eq!(
+                error.retry_delay(1),
+                retry.map(std::time::Duration::from_secs),
+                "{code}"
+            );
+            assert!(
+                matches!(error, LanguageModelCompletionError::ProviderRejection {
+                category: actual, status: Some(http_status), ..
+            } if actual == category && http_status.as_u16() == status),
+                "{code}"
+            );
+            cx.run_until_parked();
+            let revoked = status == 401 || code == "ai_access_revoked";
+            assert_eq!(
+                credentials
+                    .state
+                    .lock()
+                    .keys
+                    .contains_key(CREDENTIAL.as_str()),
+                !revoked
+            );
+            assert_eq!(
+                cx.read(|cx| provider.is_authenticated(cx)),
+                !revoked && code != "ai_suspended"
+            );
+            if code == "ai_suspended" {
+                cx.update(|cx| provider.refresh_models(cx));
+                cx.run_until_parked();
+                assert!(cx.read(|cx| provider.is_authenticated(cx)));
+            }
+        }
+    }
+
+    #[gpui::test]
+    async fn vnc_late_revocation_cannot_clear_a_new_session(cx: &mut TestAppContext) {
+        let credentials = saved_session();
+        let client = FakeHttpClient::create(|request| async move {
+            let body = match request.uri().path() {
+                "/api/ai/oauth/me" => json!({"user":{"username":"member"}}),
+                "/api/ai/v1/models" => {
+                    json!({"data":[{"id":"main","max_tokens":8192,"max_output_tokens":1024}]})
+                }
+                "/api/ai/oauth/revoke" => json!({"revoked":true}),
+                _ => anyhow::bail!("Unexpected request"),
+            };
+            Ok(Response::builder().body(AsyncBody::from(body.to_string()))?)
+        });
+        let provider = cx.update(|cx| VncProvider::new(client, credentials.clone(), cx));
+        cx.run_until_parked();
+        let old_session = provider
+            .state
+            .read_with(cx, |state, _| state.session.clone())
+            .expect("restored session");
+        provider
+            .state
+            .update(cx, |state, cx| state.run(Operation::Logout, cx));
+        cx.run_until_parked();
+        assert!(credentials.state.lock().keys.is_empty());
+        let new_token = b"vnc_ais_second_session";
+        credentials
+            .state
+            .lock()
+            .keys
+            .insert(CREDENTIAL.to_string(), new_token.to_vec());
+        provider
+            .state
+            .update(cx, |state, cx| state.run(Operation::Restore, cx));
+        cx.run_until_parked();
+        for operation in [Operation::Expired, Operation::Suspended] {
+            assert!(
+                provider
+                    .invalidated
+                    .unbounded_send((old_session.clone(), operation))
+                    .is_ok()
+            );
+            cx.run_until_parked();
+            assert!(cx.read(|cx| provider.is_authenticated(cx)));
+            assert_eq!(
+                credentials
+                    .state
+                    .lock()
+                    .keys
+                    .get(CREDENTIAL.as_str())
+                    .map(Vec::as_slice),
+                Some(new_token.as_slice())
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn vnc_browser_denial_does_not_exchange_or_store_a_code(cx: &mut TestAppContext) {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpStream;
+        let credentials = Arc::new(FakeCredentialsProvider::default());
+        let client =
+            FakeHttpClient::create(|_| async { panic!("Denied access must not reach the API") });
+        let provider = cx.update(|cx| VncProvider::new(client, credentials.clone(), cx));
+        cx.run_until_parked();
+        cx.executor().allow_parking();
+        provider
+            .state
+            .update(cx, |state, cx| state.run(Operation::Login, cx));
+        cx.run_until_parked();
+        let url = Url::parse(&cx.opened_url().expect("browser URL")).expect("authorize URL");
+        let parameters = url
+            .query_pairs()
+            .into_owned()
+            .collect::<collections::HashMap<_, _>>();
+        let redirect =
+            Url::parse(parameters.get("redirect_uri").expect("redirect")).expect("loopback URL");
+        let port = redirect.port().expect("ephemeral port");
+        let state = parameters.get("state").expect("state");
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect loopback");
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .expect("read timeout");
+        write!(stream,"GET /callback?error=access_denied&state={state} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").expect("send denial");
+        let mut response = String::new();
+        stream
+            .read_to_string(&mut response)
+            .expect("denial response");
+        assert!(response.starts_with("HTTP/1.1 400"));
+        assert!(cx.update(|cx| provider.authenticate(cx)).await.is_err());
+        assert!(!cx.read(|cx| provider.is_authenticated(cx)));
+        assert!(credentials.state.lock().keys.is_empty());
+    }
+
+    #[gpui::test]
+    async fn vnc_refresh_removes_unavailable_models_and_can_be_cancelled_by_logout(
+        cx: &mut TestAppContext,
+    ) {
+        let credentials = saved_session();
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let client = FakeHttpClient::create({
+            let requests = requests.clone();
+            move |request| {
+                let requests = requests.clone();
+                async move {
+                    let body = match request.uri().path() {
+                        "/api/ai/oauth/me" => json!({"user":{"username":"member"}}),
+                        "/api/ai/v1/models" => match requests.fetch_add(1, Ordering::SeqCst) {
+                            0 => {
+                                json!({"data":[{"id":"main","max_tokens":8192,"max_output_tokens":512}]})
+                            }
+                            1 => json!({"data":[]}),
+                            _ => futures::future::pending().await,
+                        },
+                        "/api/ai/oauth/revoke" => json!({"revoked":true}),
+                        _ => anyhow::bail!("Unexpected request"),
+                    };
+                    Ok(Response::builder().body(AsyncBody::from(body.to_string()))?)
+                }
+            }
+        });
+        let provider = cx.update(|cx| VncProvider::new(client, credentials.clone(), cx));
+        cx.run_until_parked();
+        assert!(cx.read(|cx| provider.is_authenticated(cx)));
+        cx.update(|cx| provider.refresh_models(cx));
+        cx.run_until_parked();
+        assert!(cx.read(|cx| provider.provided_models(cx)).is_empty());
+        assert!(
+            provider
+                .state
+                .read_with(cx, |state, _| state.error.is_some())
+        );
+        cx.update(|cx| provider.refresh_models(cx));
+        cx.run_until_parked();
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+        let waiting = cx.update(|cx| provider.authenticate(cx));
+        provider
+            .state
+            .update(cx, |state, cx| state.run(Operation::Logout, cx));
+        cx.run_until_parked();
+        assert!(matches!(
+            waiting.await,
+            Err(AuthenticateError::CredentialsNotFound)
+        ));
+        assert!(credentials.state.lock().keys.is_empty());
+        assert!(
+            provider
+                .state
+                .read_with(cx, |state, _| state.session.is_none()
+                    && state.operation.is_none()
+                    && state.error.is_none())
+        );
+    }
+
+    #[gpui::test]
+    async fn vnc_expired_session_clears_only_vnc_credentials(cx: &mut TestAppContext) {
+        let credentials = saved_session();
+        credentials.state.lock().keys.insert("VNC".into(), vec![1]);
+        let client = FakeHttpClient::create(|_| async {
+            Ok(Response::builder()
+                .status(401)
+                .body(AsyncBody::from(r#"{"error":{"code":"session_revoked"}}"#))?)
+        });
+        let provider = cx.update(|cx| VncProvider::new(client, credentials.clone(), cx));
+        cx.run_until_parked();
+        assert!(!cx.update(|cx| provider.is_authenticated(cx)));
+        let storage = credentials.state.lock();
+        assert!(!storage.keys.contains_key(CREDENTIAL.as_str()));
+        assert!(storage.keys.contains_key("VNC"));
+    }
+
+    #[test]
+    fn vnc_suspension_and_rate_limit_are_not_revocations() {
+        assert!(ApiError::new(403, br#"{"error":{"code":"ai_access_revoked"}}"#, None).revoked);
+        assert!(!ApiError::new(403, br#"{"error":{"code":"ai_suspended"}}"#, None).revoked);
+        let rate = ApiError::new(429, b"", Some(&HeaderValue::from_static("34")));
+        assert!(!rate.revoked && rate.message.contains("34"));
+        assert!(
+            ApiError::new(402, b"", None)
+                .message
+                .contains("spending limit")
+        );
+        assert!(!ApiError::new(503, b"", None).revoked);
+    }
+}
