@@ -1184,6 +1184,7 @@ pub struct Editor {
     pub change_list: ChangeList,
     inline_value_cache: InlineValueCache,
     number_deleted_lines: bool,
+    compact_diff_preview: bool,
 
     selection_drag_state: SelectionDragState,
     colors: Option<LspColorData>,
@@ -1251,6 +1252,7 @@ pub struct EditorSnapshot {
     sticky_line_number_digits: usize,
     show_line_numbers: Option<bool>,
     number_deleted_lines: bool,
+    compact_diff_preview: bool,
     show_git_diff_gutter: Option<bool>,
     show_code_actions: Option<bool>,
     show_runnables: Option<bool>,
@@ -2584,6 +2586,7 @@ impl Editor {
             accent_data: None,
             bracket_fetched_tree_sitter_chunks: HashMap::default(),
             number_deleted_lines: false,
+            compact_diff_preview: false,
             refresh_matching_bracket_highlights_task: Task::ready(()),
             lsp_document_links: LspDocumentLinks::new(cx),
             lsp_document_symbols: HashMap::default(),
@@ -3147,6 +3150,7 @@ impl Editor {
                 .map_or(0, |hold| hold.min_line_number_digits),
             show_line_numbers: self.show_line_numbers,
             number_deleted_lines: self.number_deleted_lines,
+            compact_diff_preview: self.compact_diff_preview,
             show_git_diff_gutter: self.show_git_diff_gutter,
             semantic_tokens_enabled: self.semantic_token_state.enabled(),
             show_code_actions: self.show_code_actions,
@@ -12555,7 +12559,9 @@ impl EditorSnapshot {
             let is_singleton = self.buffer_snapshot().is_singleton();
 
             let left_padding = git_blame_entries_width.unwrap_or(Pixels::ZERO)
-                + if !is_singleton {
+                + if self.compact_diff_preview {
+                    ch_advance * 3.
+                } else if !is_singleton {
                     ch_width * 4.0
                 // runnables, breakpoints and bookmarks are shown in the same place
                 // if all three are there only the runnable is shown
@@ -12571,7 +12577,9 @@ impl EditorSnapshot {
 
             let shows_folds = is_singleton && gutter_settings.folds;
 
-            let right_padding = if shows_folds && show_line_numbers {
+            let right_padding = if self.compact_diff_preview {
+                ch_advance
+            } else if shows_folds && show_line_numbers {
                 ch_width * 4.0
             } else if shows_folds || (!is_singleton && show_line_numbers) {
                 ch_width * 3.0

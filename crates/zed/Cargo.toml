@@ -2,7 +2,7 @@
 description = "DeepSeek Focus, an agent-first code editor built with Rust and GPUI."
 edition.workspace = true
 name = "zed"
-version = "1.35.0"
+version = "1.0.0"
 publish.workspace = true
 license = "GPL-3.0-or-later"
 default-run = "deepseek"

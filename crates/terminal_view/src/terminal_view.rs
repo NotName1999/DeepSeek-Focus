@@ -151,7 +151,7 @@ pub enum TerminalMode {
     #[default]
     Standalone,
     Embedded {
-        max_lines_when_unfocused: Option<usize>,
+        inline_line_limit: Option<usize>,
     },
 }
 
@@ -286,15 +286,9 @@ impl TerminalView {
         }
     }
 
-    /// Enable 'embedded' mode where the terminal displays the full content with an optional limit of lines.
-    pub fn set_embedded_mode(
-        &mut self,
-        max_lines_when_unfocused: Option<usize>,
-        cx: &mut Context<Self>,
-    ) {
-        self.mode = TerminalMode::Embedded {
-            max_lines_when_unfocused,
-        };
+    /// Switch to a scrollable viewport when the inline output exceeds this many lines.
+    pub fn set_embedded_mode(&mut self, inline_line_limit: Option<usize>, cx: &mut Context<Self>) {
+        self.mode = TerminalMode::Embedded { inline_line_limit };
         cx.notify();
     }
 
@@ -368,28 +362,21 @@ impl TerminalView {
     /// Returns the current `ContentMode` depending on the set `TerminalMode` and the current number of lines
     ///
     /// Note: Even in embedded mode, the terminal will fallback to scrollable when its content exceeds `MAX_EMBEDDED_LINES`
-    pub fn content_mode(&self, window: &Window, cx: &App) -> ContentMode {
+    pub fn content_mode(&self, _window: &Window, cx: &App) -> ContentMode {
         match &self.mode {
             TerminalMode::Standalone => ContentMode::Scrollable,
-            TerminalMode::Embedded {
-                max_lines_when_unfocused,
-            } => {
+            TerminalMode::Embedded { inline_line_limit } => {
                 let terminal = self.terminal.read(cx);
                 let total_lines = terminal.total_lines();
-
                 if total_lines > Self::MAX_EMBEDDED_LINES {
+                    return ContentMode::Scrollable;
+                }
+                let used_lines = terminal.used_lines().min(total_lines);
+                if inline_line_limit.is_some_and(|limit| used_lines > limit) {
                     ContentMode::Scrollable
                 } else {
-                    let mut displayed_lines = terminal.used_lines().min(total_lines);
-
-                    if !self.focus_handle.is_focused(window)
-                        && let Some(max_lines) = max_lines_when_unfocused
-                    {
-                        displayed_lines = displayed_lines.min(*max_lines)
-                    }
-
                     ContentMode::Inline {
-                        displayed_lines,
+                        displayed_lines: used_lines,
                         total_lines,
                     }
                 }
@@ -732,12 +719,11 @@ impl TerminalView {
             });
             let terminal = self.terminal.read(cx);
             if let Some(lines) = lines {
+                let content = terminal.last_content();
                 self.wheel.push(
-                    terminal.last_content.display_offset as f64,
+                    content.display_offset as f64,
                     f64::from(lines),
-                    terminal
-                        .total_lines()
-                        .saturating_sub(terminal.viewport_lines()) as f64,
+                    content.total_lines.saturating_sub(content.screen_lines) as f64,
                     ui::wheel::Pace::Editor,
                     cx.background_executor().now(),
                 );
@@ -1405,9 +1391,6 @@ impl TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // TODO: this should be moved out of render
-        self.scroll_handle.update(self.terminal.read(cx));
-
         if self.scroll_handle.future_display_offset.get().is_some() || self.is_alt_screen(cx) {
             self.wheel.cancel();
         }
@@ -1523,18 +1506,20 @@ impl Render for TerminalView {
                                 focused,
                                 self.should_show_cursor(focused, cx),
                                 self.mode.clone(),
+                                content_mode.clone(),
                             )),
                     )
                     .when(content_mode.is_scrollable(), |div| {
                         let colors = cx.theme().colors();
                         div.custom_scrollbars(
-                            Scrollbars::for_settings::<TerminalScrollbarSettingsWrapper>()
-                                .show_along(ScrollAxes::Vertical)
-                                .with_stable_track_along(
-                                    ScrollAxes::Vertical,
-                                    colors.editor_background,
-                                )
-                                .tracked_scroll_handle(&self.scroll_handle),
+                            (if matches!(self.mode, TerminalMode::Embedded { .. }) {
+                                Scrollbars::always_visible(ScrollAxes::Vertical)
+                            } else {
+                                Scrollbars::for_settings::<TerminalScrollbarSettingsWrapper>()
+                                    .show_along(ScrollAxes::Vertical)
+                            })
+                            .with_stable_track_along(ScrollAxes::Vertical, colors.editor_background)
+                            .tracked_scroll_handle(&self.scroll_handle),
                             window,
                             cx,
                         )
@@ -3754,6 +3739,71 @@ mod tests {
         let (bounds, draw_size) = draw_standalone_terminal(b"\x1b[?1049h$ ", cx).await;
         assert!(bounds.origin.y > px(0.));
         assert_eq!(bounds.bottom(), draw_size.height);
+    }
+
+    #[gpui::test]
+    async fn focus_embedded_output_scrolls_without_keyboard_focus(cx: &mut TestAppContext) {
+        use ui::ScrollableHandle as _;
+
+        let (project, workspace) = init_test(cx).await;
+        cx.update(|cx| {
+            ui::wheel::enable(cx);
+            cx.set_reduce_motion(true);
+        });
+        let terminal = cx.new(|cx| {
+            terminal::TerminalBuilder::new_display_only(
+                CursorShape::default(),
+                terminal::terminal_settings::AlternateScroll::On,
+                None,
+                0,
+                cx.background_executor(),
+                PathStyle::local(),
+            )
+            .subscribe(cx)
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut view = TerminalView::new(
+                terminal.clone(),
+                workspace.downgrade(),
+                None,
+                project.downgrade(),
+                window,
+                cx,
+            )
+            .with_read_only(true);
+            view.set_embedded_mode(Some(14), cx);
+            view
+        });
+        cx.simulate_resize(gpui::size(px(540.), px(220.)));
+        terminal.update(cx, |terminal, cx| {
+            terminal.write_output("long output\r\n".repeat(300).as_bytes(), cx);
+        });
+        cx.run_until_parked();
+        let draft = cx.update(|window, cx| {
+            let draft = cx.focus_handle();
+            window.focus(&draft, cx);
+            assert!(view.read(cx).content_mode(window, cx).is_scrollable());
+            draft
+        });
+        cx.simulate_event(gpui::ScrollEvent {
+            position: gpui::point(px(100.), px(80.)),
+            delta: gpui::ScrollDelta::Lines(gpui::point(0., 4.)),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(draft.is_focused(window));
+            let content = terminal.read(cx).last_content();
+            assert!(content.display_offset > 0);
+            let handle = &view.read(cx).scroll_handle;
+            let height = content.terminal_bounds.line_height;
+            let history = content.total_lines.saturating_sub(content.screen_lines);
+            assert_eq!(handle.max_offset().y, height * history as f32);
+            assert_eq!(
+                handle.offset().y,
+                -(height * (history - content.display_offset) as f32)
+            );
+        });
     }
 
     #[gpui::test]

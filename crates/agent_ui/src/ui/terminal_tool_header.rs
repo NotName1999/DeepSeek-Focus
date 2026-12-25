@@ -147,27 +147,42 @@ impl RenderOnce for TerminalToolHeader {
 
         let child_id = |name: &str| format!("terminal-tool-{name}-{id}");
 
-        let header_bg = cx
-            .theme()
-            .colors()
-            .element_background
-            .blend(cx.theme().colors().editor_foreground.opacity(0.025));
-
         let focus = workspace::video_skin::installed(cx);
+        let header_bg = cx.theme().colors().surface_background;
         let header_row = h_flex()
             .id(child_id("header"))
-            .pt_1()
-            .pl_1p5()
+            .when(focus, |header| {
+                header
+                    .h(px(36.))
+                    .border_b_1()
+                    .border_color(cx.theme().colors().border_variant)
+            })
+            .py_1()
+            .pl_2()
+            .child(
+                Icon::new(IconName::Terminal)
+                    .size(IconSize::Small)
+                    .color(if focus { Color::Accent } else { Color::Muted }),
+            )
             .pr_1()
             .flex_none()
             .gap_1()
             .justify_between()
             .rounded_t_md()
+            .when(focus, |row| {
+                row.gap_2().child(
+                    div().flex_none().child(
+                        Label::new("Run")
+                            .size(LabelSize::Small)
+                            .weight(gpui::FontWeight::SEMIBOLD),
+                    ),
+                )
+            })
             .child(
                 div().w_full().min_w_0().overflow_hidden().child(
                     Label::new(working_dir)
                         .buffer_font(cx)
-                        .size(LabelSize::XSmall)
+                        .size(LabelSize::Small)
                         .color(Color::Muted)
                         .truncate_start(),
                 ),

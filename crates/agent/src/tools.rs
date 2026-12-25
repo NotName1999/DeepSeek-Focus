@@ -26,6 +26,7 @@ mod spawn_agent_tool;
 mod symbol_locator;
 mod terminal_tool;
 mod tool_permissions;
+mod web_search_tool;
 mod write_file_tool;
 
 use crate::AgentTool;
@@ -92,6 +93,7 @@ pub use rename_tool::*;
 pub use skill_tool::*;
 pub use spawn_agent_tool::*;
 pub use symbol_locator::*;
+pub use web_search_tool::*;
 
 pub use terminal_tool::*;
 pub use tool_permissions::*;
@@ -204,6 +206,7 @@ tools! {
     DiagnosticsTool,
     EditFileTool,
     FetchTool,
+    WebSearchTool,
     FindPathTool,
     FindReferencesTool,
     GetCodeActionsTool,
@@ -277,7 +280,9 @@ mod tests {
 
         // Every other built-in tool, and unknown (e.g. MCP) tools, are allowed.
         for name in ALL_TOOL_NAMES {
-            let expected = *name != FetchTool::NAME && *name != TerminalTool::NAME;
+            let expected = *name != FetchTool::NAME
+                && *name != WebSearchTool::NAME
+                && *name != TerminalTool::NAME;
             assert_eq!(
                 tool_allowed_in_restricted_mode(name),
                 expected,

@@ -35,6 +35,9 @@ zed_actions.workspace = true
 [target.'cfg(not(target_os = "windows"))'.dependencies]
 which.workspace = true
 
+[target.'cfg(target_os = "windows")'.dependencies]
+auto_update_helper = { path = "../auto_update_helper" }
+
 [dev-dependencies]
 ctor.workspace = true
 clock= { workspace = true, "features" = ["test-support"] }

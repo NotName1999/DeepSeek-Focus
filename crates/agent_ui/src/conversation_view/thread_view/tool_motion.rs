@@ -61,7 +61,8 @@ pub(super) struct ToolPreview {
     lines: Vec<String>,
     pub(super) files: Option<usize>,
     folders: usize,
-    pub(super) code: Option<Arc<ReadCode>>,
+    pub(super) code: Option<Rc<ReadCode>>,
+    pub(super) preparing: bool,
 }
 
 pub(super) fn directory(call: &ToolCall, cx: &App) -> bool {
@@ -95,11 +96,113 @@ fn path_for_call<'a>(call: &'a ToolCall, cx: &'a App) -> Option<&'a str> {
         })
 }
 
+#[derive(IntoElement)]
+pub(super) struct ToolViewport {
+    pub id: ElementId,
+    pub selector: String,
+    pub handle: ScrollHandle,
+    pub max_height: gpui::Rems,
+    pub wide: bool,
+    pub content: AnyElement,
+}
+
+impl RenderOnce for ToolViewport {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self {
+            id,
+            selector,
+            handle,
+            max_height,
+            wide,
+            content,
+        } = self;
+        let axes = if wide {
+            ui::ScrollAxes::Both
+        } else {
+            ui::ScrollAxes::Vertical
+        };
+        let body = div()
+            .id(id.clone())
+            .debug_selector(move || selector.clone())
+            .w_full()
+            .min_w_0()
+            .max_h(max_height)
+            .track_scroll(&handle)
+            .restrict_scroll_to_axis()
+            .map(|body| {
+                if wide {
+                    body.flex().items_start().overflow_scroll()
+                } else {
+                    body.overflow_y_scroll()
+                }
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .when(!wide, |body| body.w_full())
+                    .child(content),
+            );
+        let viewport = div()
+            .w_full()
+            .min_w_0()
+            .relative()
+            .child(body)
+            .custom_scrollbars(
+                ui::Scrollbars::always_visible(axes)
+                    .id(id)
+                    .tracked_scroll_handle(&handle)
+                    .notify_content(),
+                window,
+                cx,
+            );
+        // The native scroll listener must update the offset before the outer list sees the event.
+        div()
+            .w_full()
+            .min_w_0()
+            .child(viewport)
+            .on_scroll(move |event, _, cx| {
+                let limit = handle.max_offset();
+                let delta = event.delta.pixel_delta(px(1.));
+                if (limit.y > px(0.) && delta.y != px(0.))
+                    || (limit.x > px(0.) && delta.x != px(0.))
+                {
+                    cx.stop_propagation();
+                }
+            })
+    }
+}
+
+#[derive(Clone)]
+struct ReadWindow {
+    rows: std::ops::Range<usize>,
+    text: SharedString,
+    gutter: Option<SharedString>,
+}
+
 pub(super) struct ReadCode {
     text: SharedString,
     first_number: Option<u32>,
     line_count: usize,
+    line_starts: Vec<usize>,
+    longest_line: usize,
     highlights: language::ResolvedHighlights,
+    visible: RefCell<Option<ReadWindow>>,
+}
+
+#[derive(IntoElement)]
+pub(super) struct ReadBody {
+    pub entry: usize,
+    pub code: Rc<ReadCode>,
+    pub scroll: Option<ScrollHandle>,
+}
+
+impl RenderOnce for ReadBody {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        // The parent scrollbar advances its smooth wheel offset during layout.
+        // Sample it here so a fast wheel gesture paints the current frame's rows.
+        self.code
+            .render(self.entry, false, self.scroll.as_ref(), cx)
+    }
 }
 
 impl ReadCode {
@@ -137,7 +240,7 @@ impl ReadCode {
         {
             language = languages.language_for_name_or_extension("cpp").await.ok();
         }
-        let language = language?;
+        let language = language.unwrap_or_else(|| language::PLAIN_TEXT.clone());
         let (text, first_number, line_count) = if let Some(parsed) = parse_cat_numbered_code(raw) {
             (
                 SharedString::from(parsed.code),
@@ -151,38 +254,121 @@ impl ReadCode {
                 raw.lines().count(),
             )
         };
+        let mut line_starts = Vec::with_capacity(line_count);
+        let mut longest_line = 0;
+        let mut offset = 0;
+        for line in text.split_inclusive('\n') {
+            line_starts.push(offset);
+            let content = strip_line_ending(line);
+            let columns = if content.is_ascii() && !content.as_bytes().contains(&b'\t') {
+                content.len()
+            } else {
+                content
+                    .chars()
+                    .map(|character| match character {
+                        '\t' => 8,
+                        character if character.is_ascii() => 1,
+                        _ => 2,
+                    })
+                    .sum::<usize>()
+            };
+            longest_line = longest_line.max(columns);
+            offset += line.len();
+        }
+        // A numbered last row can be empty after stripping its line number.
+        line_starts.resize(line_count, text.len());
         let highlights = language.highlight_text_resolved(text.as_ref(), 0..text.len());
         Some(Self {
             text,
             first_number,
             line_count,
+            line_starts,
+            longest_line,
             highlights,
+            visible: RefCell::default(),
         })
     }
 
-    fn visible_text(&self, preview: bool) -> SharedString {
-        if preview && self.line_count > PREVIEW_LINES {
-            let end = self
-                .text
-                .match_indices('\n')
-                .nth(PREVIEW_LINES - 1)
-                .map_or(self.text.len(), |(index, _)| index);
-            if let Some(prefix) = self.text.get(..end) {
-                return prefix.to_owned().into();
-            }
-        }
-        self.text.clone()
+    pub(super) fn copy_button(&self, entry: usize) -> impl IntoElement + use<> {
+        CopyButton::new(format!("copy-focus-code-{entry}"), self.text.clone())
+            .tooltip_label("Copy Code")
     }
 
-    pub(super) fn render(&self, entry: usize, preview: bool, cx: &App) -> AnyElement {
+    fn visible_lines(&self, rows: std::ops::Range<usize>) -> ReadWindow {
+        let mut visible = self.visible.borrow_mut();
+        if let Some(window) = visible.as_ref().filter(|window| window.rows == rows) {
+            return window.clone();
+        }
+
+        let text = if rows.start == 0 && rows.end == self.line_count {
+            self.text.clone()
+        } else {
+            let start = self
+                .line_starts
+                .get(rows.start)
+                .copied()
+                .unwrap_or(self.text.len());
+            let end = self.line_starts.get(rows.end).copied();
+            let lines = self
+                .text
+                .get(start..end.unwrap_or(self.text.len()))
+                .unwrap_or_default();
+            SharedString::new(if end.is_some() {
+                strip_line_ending(lines)
+            } else {
+                lines
+            })
+        };
+        let gutter = self.first_number.map(|first| {
+            let digits = first
+                .saturating_add(self.line_count.saturating_sub(1) as u32)
+                .to_string()
+                .len();
+            SharedString::from(
+                rows.clone()
+                    .map(|index| format!("{:>digits$}", first.saturating_add(index as u32)))
+                    .join("\n"),
+            )
+        });
+        let window = ReadWindow { rows, text, gutter };
+        *visible = Some(window.clone());
+        window
+    }
+
+    pub(super) fn render(
+        &self,
+        entry: usize,
+        preview: bool,
+        scroll: Option<&ScrollHandle>,
+        cx: &App,
+    ) -> AnyElement {
         let settings = ThemeSettings::get_global(cx);
         let font_size = settings.agent_buffer_font_size(cx);
-        let text = self.visible_text(preview);
-        let count = if preview {
-            self.line_count.min(PREVIEW_LINES)
+        let line_height = ToolPreview::line_height(cx);
+        let virtualized = !preview && self.line_count > 128 && scroll.is_some();
+        let (start, end) = if virtualized && let Some(handle) = scroll {
+            let top = (f32::from(-handle.offset().y) / f32::from(line_height)).max(0.) as usize;
+            let visible =
+                (f32::from(handle.bounds().size.height) / f32::from(line_height)).ceil() as usize;
+            // Keep the same shaped text across small wheel movements and horizontal drags.
+            const BLOCK: usize = 12;
+            let anchor = top.min(self.line_count.saturating_sub(1)) / BLOCK * BLOCK;
+            (
+                anchor.saturating_sub(BLOCK),
+                (anchor + visible.max(16) + 2 * BLOCK).min(self.line_count),
+            )
         } else {
-            self.line_count
+            (
+                0,
+                if preview {
+                    self.line_count.min(PREVIEW_LINES)
+                } else {
+                    self.line_count
+                },
+            )
         };
+        let start_byte = self.line_starts.get(start).copied().unwrap_or_default();
+        let ReadWindow { text, gutter, .. } = self.visible_lines(start..end);
         let syntax = cx.theme().syntax();
         let style = TextStyle {
             font_family: settings.agent_buffer_font_family().clone(),
@@ -195,12 +381,15 @@ impl ReadCode {
         };
         let mut runs = Vec::new();
         let mut offset = 0;
-        for (range, highlight) in self
-            .highlights
-            .runs
+        let highlights = &self.highlights.runs;
+        let first_run = highlights.partition_point(|(range, _)| range.end <= start_byte);
+        for (range, highlight) in highlights
             .iter()
-            .take_while(|(range, _)| range.start < text.len())
+            .skip(first_run)
+            .take_while(|(range, _)| range.start < start_byte + text.len())
         {
+            let range =
+                range.start.saturating_sub(start_byte)..range.end.saturating_sub(start_byte);
             if range.start > offset {
                 runs.push(style.to_run(range.start - offset));
             }
@@ -218,18 +407,26 @@ impl ReadCode {
         let code = StyledText::new(text).with_runs(runs);
         h_flex()
             .debug_selector(move || format!("focus-code-{entry}-{preview}"))
-            .w_full()
-            .min_w_0()
+            .when(preview, |this| this.w_full().min_w_0())
+            .when(virtualized, |this| {
+                // Keep the scroll extent stable when the widest line leaves the visible range.
+                let width = cx
+                    .text_system()
+                    .ch_advance(cx.text_system().resolve_font(&style.font()), font_size)
+                    .unwrap_or(font_size);
+                this.h(line_height * self.line_count as f32 + px(24.))
+                    .min_w(width * (self.longest_line + 12) as f32 + px(24.))
+            })
             .items_start()
             .relative()
             .whitespace_nowrap()
             .text_size(font_size)
-            .line_height(ToolPreview::line_height(cx))
-            .when(!preview, |this| this.p_3().group("focus-read-code"))
-            .when_some(self.first_number, |this, first| {
-                let gutter = (0..count)
-                    .map(|index| first.saturating_add(index as u32))
-                    .join("\n");
+            .line_height(line_height)
+            .when(!preview, |this| this.p(px(12.)))
+            .when(virtualized, |this| {
+                this.pt(px(12.) + line_height * start as f32)
+            })
+            .when_some(gutter, |this, gutter| {
                 let mut muted = style.clone();
                 muted.color = cx.theme().colors().text_muted;
                 let run = muted.to_run(gutter.len());
@@ -242,39 +439,11 @@ impl ReadCode {
             })
             .child(
                 div()
-                    .id((
-                        if preview {
-                            "focus-read-clip"
-                        } else {
-                            "focus-read-scroll"
-                        },
-                        entry,
-                    ))
                     .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .map(|this| {
-                        if preview {
-                            this.overflow_hidden()
-                        } else {
-                            this.overflow_x_scroll().restrict_scroll_to_axis()
-                        }
-                    })
+                    .when(preview, |this| this.flex_1().min_w_0().overflow_hidden())
+                    .when(!preview, |this| this.flex_none())
                     .child(div().flex_none().child(code)),
             )
-            .when(!preview, |this| {
-                this.child(
-                    div()
-                        .absolute()
-                        .top_1()
-                        .right_1()
-                        .visible_on_hover("focus-read-code")
-                        .child(
-                            CopyButton::new(format!("copy-focus-code-{entry}"), self.text.clone())
-                                .tooltip_label("Copy Code"),
-                        ),
-                )
-            })
             .into_any_element()
     }
 }
@@ -321,7 +490,7 @@ impl PreviewCache {
             return ToolPreview::read(content.text_content(cx), directory);
         };
         let source = markdown.read(cx).source();
-        let path = path_for_call(call, cx).map(PathBuf::from);
+        let path = path_for_call(call, cx).map(Path::new);
         let file = !directory
             && call.status() == ToolCallStatus::Completed
             && (call.tool_name.as_deref().or(call.name.as_deref()) == Some("read_file")
@@ -329,10 +498,10 @@ impl PreviewCache {
                     && (path.is_some() || source.starts_with("```"))));
         let mut cache = self.0.borrow_mut();
         if let Some(cached) = cache.get(&call.id)
-            && std::ptr::eq::<str>(cached.source.as_ref(), source.as_ref())
+            && &cached.source == source
             && cached.directory == directory
             && cached.file == file
-            && cached.path == path
+            && cached.path.as_deref() == path
             && cached
                 .preview
                 .code
@@ -341,8 +510,10 @@ impl PreviewCache {
         {
             return cached.preview.clone();
         }
-        let preview = ToolPreview::read([source.as_ref()], directory);
+        let path = path.map(Path::to_path_buf);
+        let mut preview = ToolPreview::default();
         let task = if file && let Some(project) = project.upgrade() {
+            preview.preparing = true;
             let languages = project.read(cx).languages().clone();
             let id = call.id.clone();
             let source = source.clone();
@@ -351,17 +522,23 @@ impl PreviewCache {
                 .background_executor()
                 .spawn(ReadCode::prepare(source, path, languages));
             Some(cx.spawn(async move |this, cx| {
-                if let Some(code) = prepare.await {
-                    this.update(cx, |this, cx| {
-                        if let Some(cached) = this.tool_previews.0.borrow_mut().get_mut(&id) {
-                            cached.preview.code = Some(Arc::new(code));
-                            cx.notify();
-                        }
-                    })
-                    .log_err();
-                }
+                let code = prepare.await;
+                this.update(cx, |this, cx| {
+                    if let Some(cached) = this.tool_previews.0.borrow_mut().get_mut(&id) {
+                        cached.preview = match code {
+                            Some(code) => ToolPreview {
+                                code: Some(Rc::new(code)),
+                                ..Default::default()
+                            },
+                            None => ToolPreview::read([cached.source.as_ref()], false),
+                        };
+                        cx.notify();
+                    }
+                })
+                .log_err();
             }))
         } else {
+            preview = ToolPreview::read([source.as_ref()], directory);
             None
         };
         cache.put(
@@ -458,7 +635,7 @@ impl ToolPreview {
             cx.theme().colors().text
         };
         let content = if let Some(code) = self.code {
-            code.render(entry, true, cx)
+            code.render(entry, true, None, cx)
         } else {
             v_flex()
                 .w_full()
@@ -540,18 +717,163 @@ pub(super) fn directory_title(call: &ToolCall, cx: &App) -> Div {
         })
 }
 
+fn summary_text(source: &str) -> String {
+    let mut lines = source
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("```"));
+    let Some(first) = lines.next() else {
+        return String::new();
+    };
+    let mut text = first.chars().take(140).collect::<String>();
+    if text.len() < first.len() || lines.next().is_some() {
+        text.push('…');
+    }
+    text
+}
+
+fn read_summary(label: &str) -> (&str, Option<&str>) {
+    let text = label.strip_prefix("Read file ").unwrap_or(label);
+    let (file, range) = match text.rsplit_once(" (") {
+        Some((file, suffix))
+            if suffix.ends_with(')')
+                && (suffix.starts_with("lines ") || suffix.starts_with("from line ")) =>
+        {
+            (file, suffix.strip_suffix(')'))
+        }
+        _ => (text, None),
+    };
+    (file.trim_matches('`'), range)
+}
+
+pub(super) fn completed_row(entry: usize, call: &ToolCall, cx: &Context<ThreadView>) -> AnyElement {
+    let command = matches!(call.kind(), acp_v2::ToolKind::Execute);
+    let source = call.label.read(cx).source();
+    let (target, detail) = if command {
+        let command = call
+            .raw_input
+            .as_ref()
+            .and_then(|input| input.get("command")?.as_str())
+            .unwrap_or(source);
+        let elapsed = call.terminals().next().and_then(|terminal| {
+            let terminal = terminal.read(cx);
+            let duration = terminal
+                .output()?
+                .ended_at
+                .duration_since(terminal.started_at());
+            Some(if duration < Duration::from_secs(1) {
+                format!("{} ms", duration.as_millis())
+            } else {
+                duration_alt_display(duration).to_string()
+            })
+        });
+        (summary_text(command), elapsed)
+    } else {
+        let (label, range) = read_summary(source);
+        let path = path_for_call(call, cx).unwrap_or(label);
+        let range = range.map(str::to_owned).or_else(|| {
+            let input = call.raw_input.as_ref()?;
+            let start = input
+                .get("start_line")
+                .and_then(|line| line.as_u64())
+                .unwrap_or(1);
+            let end = input.get("end_line")?.as_u64()?;
+            Some(format!("lines {start}-{end}"))
+        });
+        (
+            if path == "Read file" {
+                String::new()
+            } else {
+                summary_text(basename(path))
+            },
+            range,
+        )
+    };
+    let colors = cx.theme().colors();
+    h_flex()
+        .id(("completed-tool", entry))
+        .debug_selector(move || format!("completed-tool-{entry}"))
+        .mx_5()
+        .my_1()
+        .px_3()
+        .h(px(34.))
+        .gap_2()
+        .min_w_0()
+        .overflow_hidden()
+        .rounded(px(9.))
+        .border_1()
+        .border_color(colors.border)
+        .bg(colors.surface_background)
+        .cursor_pointer()
+        .hover(|style| {
+            style
+                .bg(colors.element_hover)
+                .border_color(colors.text_accent.opacity(0.45))
+        })
+        .child(
+            Icon::new(if command {
+                IconName::Terminal
+            } else {
+                IconName::File
+            })
+            .size(IconSize::Small)
+            .color(Color::Accent),
+        )
+        .child(
+            div().flex_none().child(
+                Label::new(if command { "Run" } else { "Read" })
+                    .weight(gpui::FontWeight::SEMIBOLD)
+                    .size(LabelSize::Small),
+            ),
+        )
+        .child(
+            div().flex_1().min_w_0().overflow_hidden().child(
+                Label::new(target)
+                    .color(Color::Muted)
+                    .buffer_font(cx)
+                    .truncate(),
+            ),
+        )
+        .when_some(detail, |row, detail| {
+            row.child(
+                div()
+                    .flex_none()
+                    .rounded_md()
+                    .px_1p5()
+                    .py_0p5()
+                    .bg(colors.text.opacity(0.055))
+                    .child(
+                        Label::new(detail)
+                            .color(Color::Muted)
+                            .size(LabelSize::XSmall),
+                    ),
+            )
+        })
+        .child(
+            Icon::new(IconName::Check)
+                .size(IconSize::Small)
+                .color(Color::Success),
+        )
+        .child(
+            Icon::new(IconName::ChevronDown)
+                .color(Color::Muted)
+                .size(IconSize::Small),
+        )
+        .on_click(toggle(entry, &call.id, cx))
+        .into_any_element()
+}
+
 pub(super) fn card(this: Div, failed: bool, cx: &App) -> Div {
-    let light = cx.theme().appearance == theme::Appearance::Light;
-    this.my_1p5()
+    this.my_1()
         .rounded(px(9.))
         .border_1()
         .overflow_hidden()
         .border_color(if failed {
             cx.theme().status().error.opacity(0.55)
         } else {
-            gpui::Hsla::from(gpui::rgb(if light { 0x357490 } else { 0x83c7f5 })).opacity(0.27)
+            cx.theme().colors().border
         })
-        .bg(gpui::rgba(if light { 0xf4fbfff2 } else { 0x0d2036df }))
+        .bg(cx.theme().colors().surface_background)
 }
 
 fn status_label(status: ToolCallStatus) -> (&'static str, IconName, Color) {
@@ -703,7 +1025,9 @@ impl ThreadView {
             };
         };
         let progress = motion.progress(cx.background_executor().now());
-        let preview_height = preview.height(cx);
+        let compact =
+            crate::entry_view_state::finished_successfully(call, cx) && !directory(call, cx);
+        let preview_height = if compact { px(0.) } else { preview.height(cx) };
         let measured = motion.height.clone();
         let full_height = measured.get();
         let height = full_height
@@ -729,7 +1053,7 @@ impl ThreadView {
                         .opacity(progress)
                         .children(content),
                 )
-                .when(progress < 1., |this| {
+                .when(!compact && progress < 1., |this| {
                     this.child(
                         div()
                             .absolute()
@@ -748,6 +1072,25 @@ impl ThreadView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_summary_is_a_single_unicode_safe_line() {
+        assert_eq!(
+            summary_text("```\r\n  cargo build\r\nnext\r\n```"),
+            "cargo build…"
+        );
+        assert_eq!(summary_text(&"文".repeat(400)).chars().count(), 141);
+        assert_eq!(summary_text("README.md"), "README.md");
+        assert_eq!(
+            read_summary("Read file `docs/界.md` (lines 1-65)"),
+            ("docs/界.md", Some("lines 1-65"))
+        );
+        assert_eq!(
+            read_summary("Read file `a (copy).rs`"),
+            ("a (copy).rs", None)
+        );
+        assert_eq!(summary_text("echo `date`"), "echo `date`");
+    }
 
     #[test]
     fn focus_preview_counts_files_and_keeps_three_lines() {
@@ -795,13 +1138,13 @@ mod tests {
             .expect("Rust");
         assert_eq!(code.first_number, Some(41));
         assert_eq!(code.line_count, 4);
-        let preview = code.visible_text(true);
+        let preview = code.visible_lines(0..3).text;
         assert_eq!(
             preview.as_ref(),
             "fn main() {\n    /* Hello\n       world */"
         );
         assert_eq!(
-            code.visible_text(false).as_ref(),
+            code.visible_lines(0..code.line_count).text.as_ref(),
             "fn main() {\n    /* Hello\n       world */\n}"
         );
         assert!(
@@ -810,6 +1153,28 @@ mod tests {
                 .iter()
                 .any(|(range, _)| range.start < preview.len())
         );
+    }
+
+    #[gpui::test]
+    async fn focus_read_window_reuses_text_and_keeps_empty_last_row(cx: &mut gpui::TestAppContext) {
+        crate::test_support::init_test(cx);
+        let languages = Arc::new(language::LanguageRegistry::test(cx.executor()));
+        let source = "     8\tfirst\n     9\tTiếng Việt with a long Unicode line\n    10\t";
+        let code = ReadCode::prepare(source.into(), None, languages)
+            .await
+            .expect("plain text");
+        let window = code.visible_lines(1..3);
+        assert_eq!(
+            window.text.as_str(),
+            "Tiếng Việt with a long Unicode line\n"
+        );
+        assert_eq!(window.gutter.as_deref(), Some(" 9\n10"));
+        assert!(std::ptr::eq(
+            window.text.as_str(),
+            code.visible_lines(1..3).text.as_str()
+        ));
+        assert_eq!(code.visible_lines(2..3).text.as_str(), "");
+        assert_eq!(code.visible_lines(0..1).text.as_str(), "first");
     }
 
     #[gpui::test]

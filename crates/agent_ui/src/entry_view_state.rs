@@ -20,7 +20,7 @@ use rope::Point;
 use settings::{Settings as _, ThinkingBlockDisplay};
 use terminal_view::TerminalView;
 use theme_settings::ThemeSettings;
-use ui::{Context, TextSize};
+use ui::Context;
 use workspace::Workspace;
 
 use crate::message_editor::{MessageEditor, MessageEditorEvent, SharedSessionCapabilities};
@@ -67,6 +67,20 @@ pub struct EntryViewState {
     expanded_tool_calls: HashSet<acp_v2::ToolCallId>,
     /// Subagent cards shown for an ACP parent's outgoing session messages.
     expanded_session_message_cards: HashSet<acp_v2::MessageId>,
+}
+
+pub(crate) fn finished_successfully(call: &ToolCall, cx: &App) -> bool {
+    call.status() == acp_thread::ToolCallStatus::Completed
+        && matches!(
+            call.kind(),
+            acp_v2::ToolKind::Read | acp_v2::ToolKind::Execute
+        )
+        && call.terminals().all(|terminal| {
+            terminal.read(cx).output().is_some_and(|output| {
+                output.exit_status.exit_code.is_none_or(|code| code == 0)
+                    && output.exit_status.signal.is_none()
+            })
+        })
 }
 
 impl EntryViewState {
@@ -380,6 +394,13 @@ impl EntryViewState {
             }
             AgentThreadEntry::ToolCall(tool_call) => {
                 let id = tool_call.id.clone();
+                let completed = finished_successfully(tool_call, cx);
+                if matches!(tool_call_sync, ToolCallSync::Live)
+                    && completed
+                    && matches!(self.entries.get(index), Some(Entry::ToolCall(entry)) if !entry.completed)
+                {
+                    self.collapse_tool_call(&id);
+                }
                 let materialize_content =
                     materialize_tool_calls || self.is_tool_call_content_visible(tool_call);
                 let terminals = tool_call.terminals().cloned().collect::<Vec<_>>();
@@ -408,6 +429,9 @@ impl EntryViewState {
                         self.set_entry(
                             index,
                             Entry::ToolCall(ToolCallEntry {
+                                completed,
+                                output_scroll: ScrollHandle::default(),
+                                command_scroll: ScrollHandle::default(),
                                 content: HashMap::default(),
                                 patch_hunk_ids: HashSet::default(),
                                 restored_view_ids: HashSet::default(),
@@ -419,6 +443,7 @@ impl EntryViewState {
                         };
                         tool_call
                     };
+                tool_call_entry.completed = completed;
                 let ToolCallEntry {
                     content: views,
                     restored_view_ids,
@@ -708,6 +733,9 @@ impl AssistantMessageEntry {
 
 #[derive(Debug)]
 pub struct ToolCallEntry {
+    completed: bool,
+    output_scroll: ScrollHandle,
+    command_scroll: ScrollHandle,
     content: HashMap<EntityId, AnyEntity>,
     patch_hunk_ids: HashSet<EntityId>,
     restored_view_ids: HashSet<EntityId>,
@@ -732,6 +760,20 @@ pub enum Entry {
 }
 
 impl Entry {
+    pub(crate) fn output_scroll(&self) -> Option<&ScrollHandle> {
+        match self {
+            Self::ToolCall(call) => Some(&call.output_scroll),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn command_scroll(&self) -> Option<&ScrollHandle> {
+        match self {
+            Self::ToolCall(call) => Some(&call.command_scroll),
+            _ => None,
+        }
+    }
+
     pub fn focus_handle(&self, cx: &App) -> Option<FocusHandle> {
         match self {
             Self::UserMessage { editor, .. } => Some(editor.read(cx).focus_handle(cx)),
@@ -866,7 +908,7 @@ fn create_terminal(
         );
 
         view.set_content_top_padding(gpui::rems(TERMINAL_CONTENT_TOP_PADDING), cx);
-        view.set_embedded_mode(Some(1000), cx);
+        view.set_embedded_mode(Some(14), cx);
         view
     })
 }
@@ -888,7 +930,7 @@ fn create_multibuffer_diff_editor(
             window,
             cx,
         );
-        editor.set_show_gutter(false, cx);
+        editor.set_compact_diff_preview(cx);
         editor.disable_diagnostics(cx);
         editor.set_max_diagnostics_severity(DiagnosticSeverity::Off, cx);
         editor.disable_expand_excerpt_buttons(cx);
@@ -911,13 +953,12 @@ fn create_multibuffer_diff_editor(
 }
 
 fn diff_editor_text_style_refinement(cx: &mut App) -> TextStyleRefinement {
+    let settings = ThemeSettings::get_global(cx);
     TextStyleRefinement {
-        font_size: Some(
-            TextSize::Small
-                .rems(cx)
-                .to_pixels(ThemeSettings::get_global(cx).agent_ui_font_size(cx))
-                .into(),
-        ),
+        font_family: Some(settings.agent_buffer_font_family().clone()),
+        font_size: Some(settings.agent_buffer_font_size(cx).into()),
+        font_features: Some(settings.buffer_font.features.clone()),
+        font_fallbacks: settings.buffer_font.fallbacks.clone(),
         ..Default::default()
     }
 }

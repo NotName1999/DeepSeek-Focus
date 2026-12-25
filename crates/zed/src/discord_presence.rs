@@ -5,12 +5,12 @@ use discord_sdk::{
     activity::ActivityBuilder,
     wheel::{UserState, Wheel},
 };
-use gpui::{App, WindowHandle};
+use gpui::{App, Global, Task, TaskExt as _, WindowHandle};
 use gpui_tokio::Tokio;
 use project::trusted_worktrees::TrustedWorktrees;
-use settings::Settings;
+use settings::{Settings, SettingsStore};
 use tokio::{
-    sync::watch,
+    sync::{oneshot, watch},
     time::{Instant, sleep_until, timeout},
 };
 use workspace::{MultiWorkspace, Workspace};
@@ -104,19 +104,62 @@ impl Presence {
     }
 }
 
+struct PresenceSession {
+    sampler: Task<()>,
+    shutdown: oneshot::Sender<()>,
+    worker: Task<anyhow::Result<()>>,
+}
+
+impl Global for PresenceSession {}
+
+impl PresenceSession {
+    fn stop(self) -> Task<anyhow::Result<()>> {
+        // GPUI may not poll the cancelled sampler again before the quit deadline.
+        drop(self.shutdown);
+        drop(self.sampler);
+        self.worker
+    }
+}
+
 pub fn init(cx: &mut App) {
     if std::env::var_os("DEEPSEEK_DISABLE_DISCORD").is_some() {
         return;
     }
+    apply_settings(cx);
+    cx.observe_global::<SettingsStore>(apply_settings).detach();
+    cx.on_app_quit(|cx| {
+        let worker = cx
+            .has_global::<PresenceSession>()
+            .then(|| cx.remove_global::<PresenceSession>().stop());
+        async move {
+            if let Some(worker) = worker
+                && let Err(error) = worker.await
+            {
+                log::warn!("Discord presence stopped: {error}");
+            }
+        }
+    })
+    .detach();
+}
+
+fn apply_settings(cx: &mut App) {
+    let enabled = DiscordPresenceEnabled::get_global(cx).0;
+    if enabled == cx.has_global::<PresenceSession>() {
+        return;
+    }
+    if !enabled {
+        cx.remove_global::<PresenceSession>()
+            .stop()
+            .detach_and_log_err(cx);
+        return;
+    }
     let (sender, receiver) = watch::channel(None);
-    let worker = Tokio::spawn_result(cx, publish(receiver));
+    let (shutdown, stopped) = oneshot::channel();
+    let worker = Tokio::spawn_result(cx, publish(receiver, stopped));
     let sampler = cx.spawn(async move |cx| {
         let mut last_window: Option<WindowHandle<MultiWorkspace>> = None;
         while !sender.is_closed() {
             let presence = cx.update(|cx| {
-                if !DiscordPresenceEnabled::get_global(cx).0 {
-                    return None;
-                }
                 if let Some(active) = cx.active_window().and_then(|window| window.downcast()) {
                     last_window = Some(active);
                 }
@@ -133,25 +176,26 @@ pub fn init(cx: &mut App) {
             cx.background_executor().timer(Duration::from_secs(1)).await;
         }
     });
-    let mut tasks = Some((sampler, worker));
-    cx.on_app_quit(move |_| {
-        let tasks = tasks.take();
-        async move {
-            if let Some((sampler, worker)) = tasks {
-                drop(sampler);
-                if let Err(error) = worker.await {
-                    log::warn!("Discord presence stopped: {error}");
-                }
-            }
-        }
-    })
-    .detach();
+    cx.set_global(PresenceSession {
+        sampler,
+        shutdown,
+        worker,
+    });
 }
 
-async fn publish(mut desired: watch::Receiver<Option<Presence>>) -> anyhow::Result<()> {
+async fn publish(
+    mut desired: watch::Receiver<Option<Presence>>,
+    mut stopped: oneshot::Receiver<()>,
+) -> anyhow::Result<()> {
     let started = SystemTime::now();
-    if desired.wait_for(Option::is_some).await.is_err() {
-        return Ok(());
+    tokio::select! {
+        biased;
+        _ = &mut stopped => return Ok(()),
+        ready = desired.wait_for(Option::is_some) => {
+            if ready.is_err() {
+                return Ok(());
+            }
+        }
     }
     let (wheel, handler) = Wheel::new(Box::new(|error| log::debug!("Discord RPC: {error}")));
     let mut connection = wheel.user().0;
@@ -170,6 +214,8 @@ async fn publish(mut desired: watch::Receiver<Option<Presence>>) -> anyhow::Resu
             next_update
         };
         tokio::select! {
+            biased;
+            _ = &mut stopped => break,
             changed = desired.changed() => {
                 if changed.is_err() {
                     break;
@@ -181,12 +227,19 @@ async fn publish(mut desired: watch::Receiver<Option<Presence>>) -> anyhow::Resu
                 retrying = false;
             }
             _ = sleep_until(deadline), if pending => {
-                let result = timeout(Duration::from_secs(2), async {
+                let request = async {
                     match &current {
                         Some(presence) => client.update_activity(presence.activity(started)).await,
                         None => client.clear_activity().await,
                     }
-                }).await;
+                };
+                let result = tokio::select! {
+                    _ = &mut stopped => {
+                        retrying = true;
+                        break;
+                    }
+                    result = timeout(Duration::from_secs(2), request) => result,
+                };
                 next_update = Instant::now() + UPDATE_INTERVAL;
                 retrying = !matches!(result, Ok(Ok(_)));
                 match result {
@@ -197,12 +250,17 @@ async fn publish(mut desired: watch::Receiver<Option<Presence>>) -> anyhow::Resu
             }
         }
     }
-    if matches!(*connection.borrow(), UserState::Connected(_)) {
-        if published.is_some() || retrying {
-            timeout(Duration::from_millis(100), client.clear_activity()).await??;
+    // Leave room for GPUI's other quit handlers inside its 200 ms budget.
+    let budget = Duration::from_millis(50);
+    if matches!(*connection.borrow(), UserState::Connected(_)) && (published.is_some() || retrying)
+    {
+        match timeout(budget, client.clear_activity()).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => log::debug!("Discord rejected the final clear: {error}"),
+            Err(_) => log::debug!("Discord did not acknowledge the final clear"),
         }
-        timeout(Duration::from_millis(100), client.disconnect()).await?;
     }
+    timeout(budget, client.disconnect()).await?;
     Ok(())
 }
 
@@ -303,6 +361,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_does_not_wait_for_the_foreground_sampler() -> anyhow::Result<()> {
+        let (sender, receiver) = watch::channel(None);
+        let (shutdown, stopped) = oneshot::channel();
+        let worker = tokio::spawn(publish(receiver, stopped));
+        tokio::task::yield_now().await;
+        drop(shutdown);
+        timeout(Duration::from_millis(150), worker).await???;
+        assert!(sender.is_closed());
+        Ok(())
+    }
+
+    #[tokio::test]
     #[ignore = "Set DISCORD_INSTANCE_ID to a unique focus-test-... pipe name"]
     async fn isolated_discord_ipc() -> anyhow::Result<()> {
         use serde_json::{Value, json};
@@ -344,7 +414,8 @@ mod tests {
             .first_pipe_instance(true)
             .create(&address)?;
         let (sender, receiver) = watch::channel(None);
-        let worker = tokio::spawn(publish(receiver));
+        let (_shutdown, stopped) = oneshot::channel();
+        let worker = tokio::spawn(publish(receiver, stopped));
         timeout(Duration::from_secs(25), async {
             assert!(timeout(Duration::from_millis(150), pipe.connect()).await.is_err());
             sender.send(Some(Presence {

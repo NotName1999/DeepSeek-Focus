@@ -351,6 +351,15 @@ impl Editor {
         self.set_relative_line_number(Some(!is_relative.enabled()), cx)
     }
 
+    pub fn set_compact_diff_preview(&mut self, cx: &mut Context<Self>) {
+        self.compact_diff_preview = true;
+        self.set_show_gutter(true, cx);
+        self.set_show_line_numbers(true, cx);
+        self.set_number_deleted_lines(true, cx);
+        self.set_relative_line_number(Some(false), cx);
+        self.set_show_runnables(false, cx);
+    }
+
     pub(super) fn set_number_deleted_lines(&mut self, number: bool, cx: &mut Context<Self>) {
         self.number_deleted_lines = number;
         cx.notify();

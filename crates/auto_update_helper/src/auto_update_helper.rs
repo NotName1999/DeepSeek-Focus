@@ -67,6 +67,22 @@ mod windows_impl {
             return action.run(app_dir);
         }
 
+        if app_dir.file_name() == Some(OsStr::new("updates"))
+            && helper_dir
+                .file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|name| name.starts_with("focus-"))
+        {
+            let installation = app_dir.parent().context("Missing installation directory")?;
+            let args = parse_args(arguments);
+            return updater::run_focus_setup(
+                installation,
+                helper_dir,
+                args.launch,
+                &args.launch_arguments,
+            );
+        }
+
         // Never move the live installation unless Setup has staged its replacement.
         ensure!(
             app_dir.join("install/DeepSeek.exe").is_file(),

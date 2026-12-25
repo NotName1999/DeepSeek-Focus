@@ -22,6 +22,17 @@ fn media_tool(name: &str) -> PathBuf {
             return bundled;
         }
     }
+    #[cfg(all(windows, debug_assertions))]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let installed = PathBuf::from(local)
+            .join("Programs")
+            .join("DeepSeek Focus")
+            .join("tools")
+            .join(format!("{name}.exe"));
+        if installed.is_file() {
+            return installed;
+        }
+    }
     PathBuf::from(name)
 }
 

@@ -173,11 +173,14 @@ fn register_language_model_providers(
     cx: &mut Context<LanguageModelRegistry>,
 ) {
     registry.register_provider(
-        Arc::new(VncProvider::new(
-            client.http_client(),
-            Arc::new(zed_credentials_provider::KeychainCredentialsProvider),
-            cx,
-        )),
+        Arc::new(
+            VncProvider::new(
+                client.http_client(),
+                Arc::new(zed_credentials_provider::KeychainCredentialsProvider),
+                cx,
+            )
+            .check_version(cx),
+        ),
         cx,
     );
     registry.register_provider(

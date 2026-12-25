@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result, anyhow, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use collections::HashMap;
 use credentials_provider::CredentialsProvider;
 use futures::{
     AsyncReadExt as _, FutureExt as _, StreamExt as _,
@@ -10,7 +11,9 @@ use futures::{
     stream,
 };
 use gpui::{App, AppContext, AsyncApp, Context, Entity, SharedString, Task, Window};
-use http_client::{AsyncBody, CustomHeaders, HttpClient, Request, http::HeaderValue};
+use http_client::{
+    AsyncBody, CustomHeaders, HttpClient, HttpRequestExt as _, Request, http::HeaderValue,
+};
 use language_model::{
     AuthenticateError, IconOrSvg, InlineDescription, InlineProviderSettings, LanguageModel,
     LanguageModelClient, LanguageModelCompletionError, LanguageModelCompletionStream,
@@ -32,7 +35,12 @@ use ui::prelude::*;
 use url::Url;
 
 const API: &str = "https://vncheater.com/api/ai";
+const IDE_VERSION: &str = match option_env!("RELEASE_VERSION") {
+    Some(version) => version,
+    None => "1.0.0",
+};
 const CLIENT_ID: &str = "vncheater-ide";
+const SESSION_ENDED: &str = "Your VNCheater session is no longer valid. Please sign in again.";
 static CREDENTIAL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     let profile = Sha256::digest(paths::config_dir().as_os_str().as_encoded_bytes());
     format!(
@@ -63,6 +71,7 @@ impl Login {
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(self.verifier.as_bytes()));
         url.query_pairs_mut()
             .append_pair("client_id", CLIENT_ID)
+            .append_pair("ide_version", IDE_VERSION)
             .append_pair("response_type", "code")
             .append_pair("redirect_uri", redirect_uri)
             .append_pair("scope", "ai:models ai:chat")
@@ -90,6 +99,7 @@ impl Login {
         let body = json!({
             "grant_type": "authorization_code",
             "client_id": CLIENT_ID,
+            "ide_version": IDE_VERSION,
             "code": callback.code,
             "code_verifier": self.verifier,
             "redirect_uri": redirect_uri,
@@ -120,6 +130,7 @@ struct ApiError {
     status: u16,
     revoked: bool,
     suspended: bool,
+    download_url: Option<Url>,
     retry_after: Option<std::time::Duration>,
     message: String,
 }
@@ -136,7 +147,11 @@ impl ApiError {
     fn new(status: u16, body: &[u8], retry_after: Option<&HeaderValue>) -> Self {
         let envelope = serde_json::from_slice::<Value>(body).unwrap_or_default();
         let code = envelope["error"]["code"].as_str().unwrap_or_default();
-        let revoked = status == 401
+        let revoked = (status == 401
+            && matches!(
+                code,
+                "session_expired" | "session_revoked" | "invalid_api_key"
+            ))
             || (status == 403
                 && matches!(
                     code,
@@ -147,9 +162,34 @@ impl ApiError {
                 ));
         let retry_after = retry_after.and_then(|value| value.to_str().ok()?.parse::<u64>().ok());
         let message = match status {
+            400 | 422
+                if matches!(
+                    code,
+                    "unsupported_image"
+                        | "unsupported_image_input"
+                        | "vision_not_supported"
+                        | "image_not_supported"
+                ) =>
+            {
+                "This model rejected the image. Select a model with image support and retry.".into()
+            }
             400 if code == "invalid_grant" => "Authorization expired. Please sign in again.".into(),
-            401 => "VNCheater session expired. Please sign in again.".into(),
-            402 => "VNCheater spending limit reached. Contact your administrator.".into(),
+            401 if revoked => SESSION_ENDED.into(),
+            401 => "VNCheater could not verify your session (HTTP 401). Refresh your account in Settings.".into(),
+            402 => {
+                let scope = if code.starts_with("model_") {
+                    "Model"
+                } else {
+                    "Account"
+                };
+                let reset = retry_after
+                    .map(|seconds| format!(" Resets in {seconds} seconds."))
+                    .unwrap_or_default();
+                format!(
+                    "{scope} spending limit reached.{reset} Open Quota next to the model selector for details."
+                )
+            }
+            426 => version_message(&envelope["error"]),
             403 if code == "ai_suspended" => "VNCheater AI access is suspended.".into(),
             403 => "VNCheater AI access denied. Check your account permissions.".into(),
             429 => match retry_after {
@@ -163,6 +203,7 @@ impl ApiError {
             status,
             revoked,
             suspended: status == 403 && code == "ai_suspended",
+            download_url: download_url(&envelope["error"]),
             retry_after: retry_after
                 .filter(|_| matches!(status, 429 | 502 | 503))
                 .map(std::time::Duration::from_secs),
@@ -180,7 +221,10 @@ async fn request(
     let mut builder = Request::builder()
         .method(if body.is_some() { "POST" } else { "GET" })
         .uri(format!("{API}/{path}"))
-        .header("Accept", "application/json");
+        .header("Accept", "application/json")
+        .header("X-IDE-Client", CLIENT_ID)
+        .header("X-IDE-Version", IDE_VERSION)
+        .timeout(std::time::Duration::from_secs(30));
     if let Some(token) = token {
         let mut value = HeaderValue::from_str(&format!("Bearer {token}"))?;
         value.set_sensitive(true);
@@ -203,6 +247,17 @@ async fn request(
         .read_to_end(&mut bytes)
         .await?;
     if !response.status().is_success() {
+        if response.status().as_u16() == 401 {
+            match path {
+                "oauth/me" | "oauth/revoke" => {}
+                "oauth/token" => {
+                    anyhow::bail!("VNCheater rejected the sign-in request. Please try again.")
+                }
+                _ => anyhow::bail!(
+                    "VNCheater rejected the request (HTTP 401). Refresh your account in Settings."
+                ),
+            }
+        }
         return Err(ApiError::new(
             response.status().as_u16(),
             &bytes,
@@ -213,8 +268,46 @@ async fn request(
     serde_json::from_slice(&bytes).context("Unexpected VNCheater response.")
 }
 
+async fn account_profile(client: &dyn HttpClient, token: &str) -> Result<Value> {
+    let profile = request(client, "oauth/me", Some(token), None).await?;
+    ensure!(
+        profile.is_object(),
+        "Invalid VNCheater account information."
+    );
+    if profile["account"]["is_suspended"] == true || profile["usage"]["is_suspended"] == true {
+        return Err(ApiError::new(403, br#"{"error":{"code":"ai_suspended"}}"#, None).into());
+    }
+    Ok(profile)
+}
+
+// A model upstream can return its own 401, including for background title requests.
+// Only the account endpoint can confirm that the IDE session itself was revoked.
+async fn verify_chat_rejection(
+    client: &dyn HttpClient,
+    token: &str,
+    model: &str,
+    mut rejection: ApiError,
+) -> ApiError {
+    rejection.revoked = false;
+    rejection.message = match account_profile(client, token).await {
+        Ok(_) => format!(
+            "VNCheater rejected the request for {model} (HTTP 401). Your session is active. Retry later or choose another model."
+        ),
+        Err(error) => {
+            if let Ok(account_error) = error.downcast::<ApiError>()
+                && (account_error.revoked || account_error.suspended || account_error.status == 426)
+            {
+                return account_error;
+            }
+            "VNCheater rejected the request (HTTP 401). Your session could not be verified. Refresh your account in Settings and retry.".into()
+        }
+    };
+    rejection
+}
+
 #[derive(Clone)]
 struct Model {
+    quota: Option<Value>,
     language_model: LanguageModel,
     parallel_tools: bool,
 }
@@ -268,39 +361,84 @@ impl Model {
         };
         let tools =
             capability(&["supports_tools", "tools", "supports_function_calling"]).unwrap_or(true);
-        let images = capability(&["supports_images", "images", "vision", "supports_vision"])
-            .or_else(|| {
-                metadata["input_modalities"]
-                    .as_array()
-                    .map(|values| values.iter().any(|value| value == "image"))
+        let images = capability(&[
+            "supports_images",
+            "images",
+            "vision",
+            "supports_vision",
+            "supports_image_input",
+            "image_input",
+            "multimodal",
+        ])
+        .or_else(|| {
+            [
+                &metadata["input_modalities"],
+                &metadata["capabilities"]["input_modalities"],
+                &metadata["architecture"]["input_modalities"],
+                &metadata["modalities"]["input"],
+            ]
+            .into_iter()
+            .find_map(|value| value.as_array())
+            .map(|values| {
+                values
+                    .iter()
+                    .any(|value| matches!(value.as_str(), Some("image" | "images")))
             })
-            .unwrap_or(known.is_some());
+        })
+        .unwrap_or_else(|| {
+            let name = id.rsplit('/').next().unwrap_or(id).to_ascii_lowercase();
+            known.is_some()
+                || [
+                    "gpt-4o",
+                    "gpt-4.1",
+                    "gpt-5",
+                    "gpt-6",
+                    "claude-3",
+                    "claude-sonnet-4",
+                    "claude-opus-4",
+                    "gemini-2",
+                    "gemini-3",
+                ]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+        });
         let levels = metadata["supported_reasoning_levels"]
             .as_array()
             .or_else(|| metadata["supported_reasoning_efforts"].as_array())
-            .or_else(|| metadata["capabilities"]["supported_reasoning_levels"].as_array());
+            .or_else(|| metadata["capabilities"]["supported_reasoning_levels"].as_array())
+            .or_else(|| metadata["capabilities"]["supported_reasoning_efforts"].as_array());
+        let reasoning = capability(&["supports_reasoning", "reasoning", "supports_thinking"]);
+        let deepseek = matches!(
+            id.strip_prefix("deepseek/").unwrap_or(id),
+            "deepseek-v4-pro" | "deepseek-flash" | "deepseek-v4.1-flash"
+        );
+        let astra = matches!(id, "gpt-6.3-astra" | "openai/gpt-6.3-astra");
         let supported = ReasoningEffort::OPENAI_COMPATIBLE_SELECTABLE
             .into_iter()
             .filter(|effort| {
+                if reasoning == Some(false) {
+                    return false;
+                }
                 if let Some(levels) = levels {
                     return levels.iter().any(|level| {
                         level.as_str().or_else(|| level["effort"].as_str()) == Some(effort.value())
                     });
                 }
-                if let Some(enabled) =
-                    capability(&["supports_reasoning", "reasoning", "supports_thinking"])
-                {
-                    return enabled;
+                if astra || deepseek {
+                    return matches!(
+                        effort,
+                        ReasoningEffort::Low | ReasoningEffort::High | ReasoningEffort::Max
+                    );
                 }
-                known
-                    .as_ref()
-                    .is_some_and(|model| model.supported_reasoning_efforts().contains(effort))
+                known.as_ref().map_or(reasoning == Some(true), |model| {
+                    model.supported_reasoning_efforts().contains(effort)
+                })
             })
             .collect::<Vec<_>>();
         let default = metadata["default_reasoning_level"]
             .as_str()
             .or_else(|| metadata["default_reasoning_effort"].as_str())
-            .unwrap_or("medium");
+            .unwrap_or(if deepseek { "high" } else { "medium" });
         let default = supported
             .iter()
             .find(|effort| effort.value() == default)
@@ -319,6 +457,10 @@ impl Model {
             .or_else(|| metadata["name"].as_str())
             .unwrap_or(id);
         Self {
+            quota: metadata
+                .get("user_quota")
+                .filter(|quota| quota.is_object())
+                .cloned(),
             parallel_tools: tools
                 && capability(&["parallel_tool_calls", "supports_parallel_tool_calls"])
                     .unwrap_or(false),
@@ -422,7 +564,7 @@ async fn model_details(
             Err(error)
                 if error
                     .downcast_ref::<ApiError>()
-                    .is_some_and(|error| matches!(error.status, 401 | 403)) =>
+                    .is_some_and(|error| matches!(error.status, 401 | 403 | 426)) =>
             {
                 return Err(error);
             }
@@ -504,6 +646,139 @@ async fn catalog(client: &dyn HttpClient, token: &str) -> Result<Vec<Model>> {
     Ok(models)
 }
 
+fn usd_amount(value: &Value) -> Option<f64> {
+    value
+        .as_f64()
+        .or_else(|| value.as_str()?.parse().ok())
+        .filter(|amount| amount.is_finite() && *amount >= 0.)
+}
+
+fn format_usd(amount: f64) -> String {
+    if amount > 0. && amount < 0.000001 {
+        return "<$0.000001".into();
+    }
+    let mut formatted = format!("${amount:.6}");
+    for _ in 0..4 {
+        if !formatted.ends_with('0') {
+            break;
+        }
+        formatted.pop();
+    }
+    formatted
+}
+
+#[derive(Default)]
+struct QuotaSnapshot {
+    limits: Value,
+    today: Option<f64>,
+    month: Option<f64>,
+    total: Option<f64>,
+    rules: HashMap<String, Value>,
+    model_totals: HashMap<String, f64>,
+    usage_failed: bool,
+}
+
+impl QuotaSnapshot {
+    fn from_profile(profile: &Value) -> Self {
+        let usage = &profile["usage"];
+        let limits = &profile["quotas"];
+        let mut snapshot = Self {
+            limits: limits.clone(),
+            today: usd_amount(&usage["today_usd"]),
+            month: usd_amount(&usage["monthly_usd"])
+                .or_else(|| usd_amount(&limits["monthly"]["spent_usd"])),
+            total: usd_amount(&usage["total_usd"])
+                .or_else(|| usd_amount(&limits["total"]["spent_usd"])),
+            ..Self::default()
+        };
+        if let Some(rules) = profile["model_access"]["rules"].as_array() {
+            for rule in rules {
+                if let Some(id) = rule["model_id"].as_str() {
+                    snapshot.rules.insert(id.to_owned(), rule.clone());
+                    if let Some(amount) = usd_amount(&rule["total_usd"]) {
+                        snapshot.model_totals.insert(id.to_owned(), amount);
+                    }
+                }
+            }
+        }
+        snapshot
+    }
+
+    fn model_quota<'a>(&'a self, model: &'a Model) -> Option<&'a Value> {
+        self.rules
+            .get(model.language_model.id.0.as_ref())
+            .or(model.quota.as_ref())
+    }
+
+    fn model_total(&self, model: &Model) -> Option<f64> {
+        self.model_totals
+            .get(model.language_model.id.0.as_ref())
+            .copied()
+            .or_else(|| usd_amount(&model.quota.as_ref()?["total_usd"]))
+    }
+
+    async fn fill_missing(
+        &mut self,
+        client: &dyn HttpClient,
+        token: &str,
+        model: &LanguageModelId,
+    ) {
+        let periods = [
+            (
+                "all",
+                self.total.is_none() || !self.model_totals.contains_key(model.0.as_ref()),
+            ),
+            ("today", self.today.is_none()),
+            ("month", self.month.is_none()),
+        ];
+        let responses =
+            futures::future::join_all(periods.into_iter().filter(|(_, missing)| *missing).map(
+                |(period, _)| async move {
+                    let path = format!("oauth/usage?period={period}&limit=0");
+                    (period, request(client, &path, Some(token), None).await)
+                },
+            ))
+            .await;
+        for (period, response) in responses {
+            let usage = match response {
+                Ok(usage)
+                    if usage["period"]
+                        .as_str()
+                        .is_none_or(|actual| actual == period) =>
+                {
+                    usage
+                }
+                Ok(_) => {
+                    self.usage_failed = true;
+                    continue;
+                }
+                Err(error) => {
+                    log::warn!("Could not refresh VNCheater {period} spending: {error}");
+                    self.usage_failed = true;
+                    continue;
+                }
+            };
+            let amount = usd_amount(&usage["summary"]["cost_total_usd"]);
+            match period {
+                "today" => self.today = amount,
+                "month" => self.month = amount,
+                _ => {
+                    self.total = self.total.or(amount);
+                    if let Some(rows) = usage["by_model"].as_array() {
+                        for row in rows {
+                            if let Some(id) = row["model"].as_str()
+                                && let Some(amount) = usd_amount(&row["cost_total_usd"])
+                            {
+                                self.model_totals.entry(id.to_owned()).or_insert(amount);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn account_summary(profile: &Value) -> String {
     let user = &profile["user"];
     let name = user["display_name"]
@@ -515,8 +790,8 @@ fn account_summary(profile: &Value) -> String {
     if let Some(tokens) = usage["monthly_tokens"].as_u64() {
         summary.push_str(&format!(" · {tokens} tokens this month"));
     }
-    if let Some(cost) = usage["monthly_usd"].as_f64() {
-        summary.push_str(&format!(" · ${cost:.2}"));
+    if let Some(cost) = usd_amount(&usage["monthly_usd"]) {
+        summary.push_str(&format!(" · {}", format_usd(cost)));
         if let Some(limit) = usage["monthly_limit_usd"].as_f64() {
             summary.push_str(&format!(" / ${limit:.2}"));
         }
@@ -529,9 +804,15 @@ enum Operation {
     Restore,
     Login,
     Refresh,
+    Quota,
     Logout,
     Expired,
     Suspended,
+}
+
+enum SessionEvent {
+    Update(Operation),
+    UpgradeRequired(String, Option<Url>),
 }
 
 struct AccountTask {
@@ -546,6 +827,9 @@ pub struct State {
     session: Option<Arc<str>>,
     models: Vec<Model>,
     account: Option<SharedString>,
+    quota: QuotaSnapshot,
+    version_warning: Option<SharedString>,
+    download_url: Option<Url>,
     error: Option<SharedString>,
     operation: Option<Operation>,
     waiting_for_browser: bool,
@@ -557,11 +841,69 @@ impl State {
         self.session = None;
         self.models.clear();
         self.account = None;
+        self.quota = QuotaSnapshot::default();
+    }
+
+    fn require_upgrade(
+        &mut self,
+        warning: String,
+        download_url: Option<Url>,
+        cx: &mut Context<Self>,
+    ) {
+        if download_url.is_some() {
+            self.download_url = download_url;
+        }
+        if self.version_warning.as_deref() == Some(warning.as_str()) {
+            cx.notify();
+            return;
+        }
+        self.version_warning = Some(warning.clone().into());
+        cx.notify();
+        if let Some(check) = cx.try_global::<release_channel::RequestUpdateCheck>() {
+            let check = check.0;
+            cx.defer(check);
+        }
+        if let Some(window) = cx.active_window()
+            && let Err(error) = window.update(cx, |_, window, cx| {
+                let download_url = self.download_url.clone();
+                let actions: &[&str] = if download_url.is_some() {
+                    &["Close", "Open Download Page"]
+                } else {
+                    &["Close"]
+                };
+                let response = window.prompt(
+                    gpui::PromptLevel::Warning,
+                    "DeepSeek Focus update required",
+                    Some(&warning),
+                    actions,
+                    cx,
+                );
+                cx.spawn(async move |cx| {
+                    if response.await == Ok(1)
+                        && let Some(url) = download_url
+                    {
+                        cx.update(|cx| cx.open_url(url.as_str()));
+                    }
+                })
+                .detach();
+            })
+        {
+            log::warn!("Could not display the version notice: {error}");
+        }
     }
 
     fn run(&mut self, operation: Operation, cx: &mut Context<Self>) {
+        self.run_for_model(operation, None, cx);
+    }
+
+    fn run_for_model(
+        &mut self,
+        operation: Operation,
+        model: Option<LanguageModelId>,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(pending) = self.operation
-            && !(pending == Operation::Refresh
+            && !(matches!(pending, Operation::Refresh | Operation::Quota)
                 && matches!(
                     operation,
                     Operation::Expired | Operation::Suspended | Operation::Logout
@@ -609,7 +951,7 @@ impl State {
                         validate_token(token)?;
                         Arc::from(token)
                     }
-                    Operation::Refresh => current.context("Sign in to VNCheater first.")?,
+                    Operation::Refresh | Operation::Quota => current.context("Sign in to VNCheater first.")?,
                     Operation::Logout => {
                         let token = current.context("No VNCheater session.")?;
                         let result = request(client.as_ref(), "oauth/revoke", Some(&token), Some(json!({}))).await;
@@ -621,26 +963,38 @@ impl State {
                         }
                         return Ok(());
                     }
-                    Operation::Expired => return Err(ApiError::new(401, &[], None).into()),
+                    Operation::Expired => anyhow::bail!(SESSION_ENDED),
                     Operation::Suspended => return Err(ApiError::new(403, br#"{"error":{"code":"ai_suspended"}}"#, None).into()),
                 };
                 this.update(cx, |state, _| state.session = Some(token.clone()))?;
-                let profile = request(client.as_ref(), "oauth/me", Some(&token), None).await?;
-                if profile["usage"]["is_suspended"] == true {
-                    return Err(ApiError::new(403, br#"{"error":{"code":"ai_suspended"}}"#, None).into());
-                }
+                let profile = account_profile(client.as_ref(), &token).await?;
                 let account = account_summary(&profile);
-                let models = catalog(client.as_ref(), &token).await?;
-                let empty = models.is_empty();
+                let mut quota = QuotaSnapshot::from_profile(&profile);
+                if let Some(model) = model {
+                    quota.fill_missing(client.as_ref(), &token, &model).await;
+                }
+                let models = if operation == Operation::Quota {
+                    None
+                } else {
+                    Some(catalog(client.as_ref(), &token).await?)
+                };
+                let empty = models.as_ref().is_some_and(Vec::is_empty);
                 this.update(cx, |state, _| {
                     state.account = Some(account.into());
-                    state.models = models;
+                    state.quota = quota;
+                    if let Some(models) = models {
+                        state.models = models;
+                    }
                 })?;
                 ensure!(!empty, "No models are available for this VNCheater account.");
                 Ok(())
             }.await;
+            let upgrade_required = result.as_ref().err()
+                .and_then(|error| error.downcast_ref::<ApiError>())
+                .filter(|error| error.status == 426)
+                .map(|error| error.download_url.clone());
             let mut error = result.err().map(|error| {
-                let revoked = is_revoked(&error);
+                let revoked = operation == Operation::Expired || is_revoked(&error);
                 let blocked = revoked || error.downcast_ref::<ApiError>().is_some_and(|error| error.status == 403);
                 (revoked, blocked, error.to_string())
             });
@@ -655,6 +1009,9 @@ impl State {
                         state.clear();
                     } else if blocked {
                         state.models.clear();
+                    }
+                    if let Some(download_url) = upgrade_required {
+                        state.require_upgrade(message.clone(), download_url, cx);
                     }
                     state.error = Some(message.into());
                 }
@@ -694,11 +1051,34 @@ fn is_revoked(error: &anyhow::Error) -> bool {
 
 pub struct VncProvider {
     state: Entity<State>,
-    invalidated: mpsc::UnboundedSender<(Arc<str>, Operation)>,
+    invalidated: mpsc::UnboundedSender<(Arc<str>, SessionEvent)>,
     request_limiters: ModelRateLimiters,
 }
 
 impl VncProvider {
+    pub fn check_version(self, cx: &mut App) -> Self {
+        let client = self.state.read(cx).client.clone();
+        let state = self.state.downgrade();
+        cx.spawn(async move |cx| {
+            let info = request(
+                client.as_ref(),
+                &format!("client-info?version={IDE_VERSION}"),
+                None,
+                None,
+            )
+            .await?;
+            let version = &info["client_version"];
+            if version["is_allowed"] == false {
+                state.update(cx, |state, cx| {
+                    state.require_upgrade(version_message(version), download_url(version), cx)
+                })?;
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+        self
+    }
+
     #[cfg(feature = "test-support")]
     pub fn test(client: Arc<dyn HttpClient>, cx: &mut App) -> Self {
         let credentials =
@@ -716,10 +1096,10 @@ impl VncProvider {
         credentials: Arc<dyn CredentialsProvider>,
         cx: &mut App,
     ) -> Self {
-        let (invalidated, mut receiver) = mpsc::unbounded::<(Arc<str>, Operation)>();
+        let (invalidated, mut receiver) = mpsc::unbounded::<(Arc<str>, SessionEvent)>();
         let state = cx.new(|cx: &mut Context<State>| {
             cx.spawn(async move |state, cx| {
-                while let Some((token, operation)) = receiver.next().await {
+                while let Some((token, event)) = receiver.next().await {
                     if state
                         .update(cx, |state, cx| {
                             if state
@@ -727,7 +1107,12 @@ impl VncProvider {
                                 .as_ref()
                                 .is_some_and(|session| Arc::ptr_eq(&token, session))
                             {
-                                state.run(operation, cx);
+                                match event {
+                                    SessionEvent::Update(operation) => state.run(operation, cx),
+                                    SessionEvent::UpgradeRequired(warning, download_url) => {
+                                        state.require_upgrade(warning, download_url, cx)
+                                    }
+                                }
                             }
                         })
                         .is_err()
@@ -743,6 +1128,9 @@ impl VncProvider {
                 session: None,
                 models: Vec::new(),
                 account: None,
+                quota: QuotaSnapshot::default(),
+                version_warning: None,
+                download_url: None,
                 error: None,
                 operation: None,
                 waiting_for_browser: false,
@@ -828,6 +1216,23 @@ impl LanguageModelProvider for VncProvider {
             }
         });
     }
+    fn quota_view(&self, model: &LanguageModelId, cx: &mut App) -> Option<gpui::AnyView> {
+        self.state.update(cx, |state, cx| {
+            if state.session.is_some() {
+                state.run_for_model(Operation::Quota, Some(model.clone()), cx);
+            }
+        });
+        Some(
+            cx.new(|cx| {
+                cx.observe(&self.state, |_, _, cx| cx.notify()).detach();
+                QuotaView {
+                    state: self.state.clone(),
+                    model: model.clone(),
+                }
+            })
+            .into(),
+        )
+    }
     fn settings_view(&self, _: &mut App) -> Option<ProviderSettingsView> {
         let state = self.state.clone();
         Some(ProviderSettingsView::Inline(InlineProviderSettings {
@@ -864,6 +1269,16 @@ impl LanguageModelClient for VncProvider {
     {
         let config =
             self.state.read_with(cx, |state, _| {
+                if let Some(warning) = &state.version_warning {
+                    return Err(LanguageModelCompletionError::from_provider_response(
+                        VNC_PROVIDER_NAME,
+                        Some(http_client::http::StatusCode::UPGRADE_REQUIRED),
+                        None,
+                        warning.to_string(),
+                        None,
+                        ProviderErrorCategory::InvalidRequest,
+                    ));
+                }
                 let token = state.session.clone().ok_or_else(|| {
                     LanguageModelCompletionError::NoApiKey {
                         provider: VNC_PROVIDER_NAME,
@@ -874,10 +1289,33 @@ impl LanguageModelClient for VncProvider {
                     .iter()
                     .find(|item| item.language_model.id == model.id)
                     .ok_or_else(|| unavailable_error(model))?;
+                let mut headers = vec![
+                    (
+                        http_client::http::HeaderName::from_static("x-ide-version"),
+                        HeaderValue::from_static(IDE_VERSION),
+                    ),
+                    (
+                        http_client::http::HeaderName::from_static("x-ide-client"),
+                        HeaderValue::from_static(CLIENT_ID),
+                    ),
+                ];
+                if let Some(thread_id) = request.thread_id.as_deref().filter(|id| !id.is_empty()) {
+                    let mut digest = Sha256::new();
+                    digest.update(b"deepseek-focus-vnc-session-v1\0");
+                    digest.update(thread_id.as_bytes());
+                    let session_id = HeaderValue::from_str(&format!("{:x}", digest.finalize()))
+                        .context("Cannot create the VNCheater conversation ID.")?;
+                    headers.push((
+                        http_client::http::HeaderName::from_static("session-id"),
+                        session_id,
+                    ));
+                }
                 Ok::<_, LanguageModelCompletionError>((
                     state.client.clone(),
                     token,
                     config.chat_request(request)?,
+                    CustomHeaders::new(headers),
+                    config.language_model.name.0.clone(),
                 ))
             });
         let invalidated = self.invalidated.clone();
@@ -886,14 +1324,14 @@ impl LanguageModelClient for VncProvider {
             .request_limiters
             .for_model(&model.id)
             .stream(async move {
-                let (client, token, request) = config?;
+                let (client, token, request, headers, model_name) = config?;
                 let response = open_ai::stream_completion(
                     client.as_ref(),
                     "VNCheater",
                     &format!("{API}/v1"),
                     &token,
                     request,
-                    &CustomHeaders::default(),
+                    &headers,
                 )
                 .await;
                 if let Err(open_ai::RequestError::HttpResponseError {
@@ -908,10 +1346,22 @@ impl LanguageModelClient for VncProvider {
                         body.as_bytes(),
                         headers.get("retry-after"),
                     );
+                    let error = if error.status == 401 {
+                        verify_chat_rejection(client.as_ref(), &token, &model_name, error).await
+                    } else {
+                        error
+                    };
                     let invalidation = if error.revoked {
-                        Some(Operation::Expired)
+                        Some(SessionEvent::Update(Operation::Expired))
+                    } else if error.status == 426 {
+                        Some(SessionEvent::UpgradeRequired(
+                            error.message.clone(),
+                            error.download_url.clone(),
+                        ))
+                    } else if error.status == 402 {
+                        Some(SessionEvent::Update(Operation::Quota))
                     } else if error.suspended {
-                        Some(Operation::Suspended)
+                        Some(SessionEvent::Update(Operation::Suspended))
                     } else {
                         None
                     };
@@ -920,17 +1370,21 @@ impl LanguageModelClient for VncProvider {
                     {
                         log::debug!("VNCheater session already closed");
                     }
-                    if matches!(error.status, 401..=403 | 429 | 502 | 503) {
+                    if matches!(error.status, 401..=403 | 426 | 429 | 502 | 503)
+                        || error.message.starts_with("This model rejected")
+                    {
                         let category = match error.status {
-                            401 => ProviderErrorCategory::Authentication,
+                            401 if error.revoked => ProviderErrorCategory::Authentication,
+                            401 => ProviderErrorCategory::Other,
                             402 => ProviderErrorCategory::PaymentRequired,
                             403 => ProviderErrorCategory::Permission,
+                            400 | 422 | 426 => ProviderErrorCategory::InvalidRequest,
                             429 => ProviderErrorCategory::RateLimit,
                             _ => ProviderErrorCategory::Overloaded,
                         };
                         return Err(LanguageModelCompletionError::from_provider_response(
                             VNC_PROVIDER_NAME,
-                            Some(*status_code),
+                            http_client::http::StatusCode::from_u16(error.status).ok(),
                             None,
                             error.message,
                             error.retry_after,
@@ -948,6 +1402,288 @@ impl LanguageModelClient for VncProvider {
             ))
         }
         .boxed()
+    }
+}
+
+fn download_url(details: &Value) -> Option<Url> {
+    let url = Url::parse(details["download_url"].as_str()?).ok()?;
+    let github = details["latest_version"].as_str().is_some_and(|version| {
+        url.as_str() == format!("https://github.com/NotName1999/DeepSeek-Focus/releases/download/v{version}/Setup.exe")
+            && !version.is_empty()
+            && version.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.')
+    });
+    (url.scheme() == "https"
+        && (url.host_str() == Some("vncheater.com") || github)
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then_some(url)
+}
+
+fn version_message(details: &Value) -> String {
+    let version = details["latest_version"]
+        .as_str()
+        .or_else(|| details["min_version"].as_str())
+        .or_else(|| details["required_versions"].as_array()?.first()?.as_str())
+        .unwrap_or("the required version");
+    format!(
+        "VNCheater requires a compatible IDE. Update DeepSeek Focus {IDE_VERSION} to {version}. Your session is saved."
+    )
+}
+
+struct QuotaView {
+    state: Entity<State>,
+    model: LanguageModelId,
+}
+
+struct QuotaLine {
+    title: String,
+    remaining: f64,
+    limit: f64,
+    reset: Option<String>,
+}
+
+impl QuotaLine {
+    fn parse(title: &str, value: &Value, prefix: &str) -> Option<Self> {
+        let get = |key: &str| value.get(format!("{prefix}{key}"));
+        if get("enabled") == Some(&Value::Bool(false)) {
+            return None;
+        }
+        let limit = usd_amount(get("limit_usd")?).filter(|limit| *limit > 0.)?;
+        let remaining = get("remaining_usd").and_then(usd_amount).or_else(|| {
+            let key = if prefix.is_empty() {
+                "spent_usd"
+            } else {
+                "usd"
+            };
+            Some(limit - usd_amount(get(key)?)?)
+        })?;
+        let title = if let Some(hours) = get("hours").and_then(Value::as_f64) {
+            format!("{title} · {hours}h")
+        } else {
+            title.to_owned()
+        };
+        let reset = get("reset_at")
+            .or_else(|| get("resets_at"))
+            .and_then(Value::as_str)
+            .map(|time| format!("Resets {}", time.replace('T', " ").replace('Z', " UTC")))
+            .or_else(|| {
+                get("seconds_remaining")?
+                    .as_u64()
+                    .map(|seconds| format!("Resets in {}m", seconds.div_ceil(60)))
+            });
+        Some(Self {
+            title,
+            limit,
+            remaining: remaining.clamp(0., limit),
+            reset,
+        })
+    }
+
+    fn render(self, cx: &App) -> impl IntoElement {
+        let used = (1. - self.remaining / self.limit).clamp(0., 1.) as f32;
+        let color = if used >= 1. {
+            Color::Error
+        } else if used >= 0.8 {
+            Color::Warning
+        } else {
+            Color::Accent
+        };
+        v_flex()
+            .gap_1()
+            .w_full()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .child(Label::new(self.title).size(LabelSize::Small))
+                    .child(
+                        Label::new(format!(
+                            "{} / {} used",
+                            format_usd(self.limit - self.remaining),
+                            format_usd(self.limit)
+                        ))
+                        .size(LabelSize::Small)
+                        .color(color),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(4.))
+                    .rounded_full()
+                    .bg(cx.theme().colors().element_selected)
+                    .child(
+                        div()
+                            .h_full()
+                            .rounded_full()
+                            .w(gpui::relative(used))
+                            .bg(color.color(cx)),
+                    ),
+            )
+            .child(
+                Label::new(match self.reset {
+                    Some(reset) => format!("{} left · {reset}", format_usd(self.remaining)),
+                    None => format!("{} left", format_usd(self.remaining)),
+                })
+                .size(LabelSize::XSmall)
+                .color(Color::Muted),
+            )
+    }
+}
+
+impl QuotaView {
+    fn section(title: SharedString, unlimited: bool, cx: &App) -> Div {
+        v_flex()
+            .w_full()
+            .gap_1()
+            .p_2()
+            .rounded_lg()
+            .border_1()
+            .border_color(cx.theme().colors().border_variant)
+            .bg(cx.theme().colors().element_background.opacity(0.4))
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .justify_between()
+                    .child(Label::new(title).truncate())
+                    .when(unlimited, |header| {
+                        header.child(
+                            div()
+                                .flex_none()
+                                .rounded_full()
+                                .px_1p5()
+                                .bg(Color::Accent.color(cx).opacity(0.12))
+                                .child(
+                                    Label::new("Unlimited")
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Accent),
+                                ),
+                        )
+                    }),
+            )
+    }
+
+    fn spending(title: &'static str, amount: Option<f64>) -> Div {
+        let value = amount
+            .map(format_usd)
+            .unwrap_or_else(|| "Unavailable".into());
+        h_flex()
+            .debug_selector(|| format!("quota-{title}-{value}"))
+            .w_full()
+            .justify_between()
+            .child(Label::new(title).size(LabelSize::Small).color(Color::Muted))
+            .child(
+                Label::new(value)
+                    .size(LabelSize::Small)
+                    .color(if amount.is_some() {
+                        Color::Default
+                    } else {
+                        Color::Muted
+                    }),
+            )
+    }
+}
+
+impl Render for QuotaView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let state = self.state.read(cx);
+        let selected = state
+            .models
+            .iter()
+            .find(|item| item.language_model.id == self.model);
+        let refresh = self.state.clone();
+        let model_id = self.model.clone();
+        let muted =
+            |text: &'static str| Label::new(text).size(LabelSize::Small).color(Color::Muted);
+        let mut body = v_flex()
+            .debug_selector(|| "vnc-quota".into())
+            .w(px(324.))
+            .p_2()
+            .gap_2()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .child(Label::new("Spending & limits"))
+                    .child(
+                        Button::new(
+                            "quota-refresh",
+                            if state.operation.is_some() {
+                                "Loading…"
+                            } else {
+                                "Refresh"
+                            },
+                        )
+                        .label_size(LabelSize::Small)
+                        .disabled(state.operation.is_some() || state.session.is_none())
+                        .on_click(move |_, _, cx| {
+                            refresh.update(cx, |state, cx| {
+                                state.run_for_model(Operation::Quota, Some(model_id.clone()), cx)
+                            })
+                        }),
+                    ),
+            );
+        if let Some(error) = state
+            .version_warning
+            .clone()
+            .or_else(|| state.error.clone())
+        {
+            body = body.child(Label::new(error).size(LabelSize::Small).color(Color::Error));
+            if state.account.is_some() {
+                body = body.child(muted("Showing the last successful check."));
+            }
+        }
+        if state.session.is_none() {
+            return body.child(muted("Sign in to VNCheater in Settings to check quota."));
+        }
+        let quota = &state.quota;
+        if quota.usage_failed {
+            body = body.child(muted("Some spending data could not be refreshed."));
+        }
+        if let Some(model) = selected {
+            let limits = quota.model_quota(model);
+            let unlimited = limits.is_some_and(|value| value["unlimited"] == true);
+            let mut section = Self::section(model.language_model.name.0.clone(), unlimited, cx)
+                .child(Self::spending("Model total", quota.model_total(model)));
+            if !unlimited {
+                let mut found = false;
+                for (prefix, title) in [("window_", "Rolling"), ("total_", "Total")] {
+                    if let Some(line) =
+                        limits.and_then(|limits| QuotaLine::parse(title, limits, prefix))
+                    {
+                        found = true;
+                        section = section.child(line.render(cx));
+                    }
+                }
+                if !found {
+                    section = section.child(muted("No separate model limit reported"));
+                }
+            }
+            body = body.child(section);
+        } else {
+            body = body.child(muted("Model unavailable"));
+        }
+        let unlimited = ["window", "monthly", "total"]
+            .iter()
+            .all(|key| quota.limits[*key]["enabled"] == false);
+        let mut account = Self::section("Account · All models".into(), unlimited, cx)
+            .child(Self::spending("Account total", quota.total))
+            .child(Self::spending("Today", quota.today))
+            .child(Self::spending("This month", quota.month));
+        let mut found = false;
+        for (key, title) in [
+            ("window", "Rolling"),
+            ("monthly", "Monthly"),
+            ("total", "Total"),
+        ] {
+            if let Some(line) = QuotaLine::parse(title, &quota.limits[key], "") {
+                found = true;
+                account = account.child(line.render(cx));
+            }
+        }
+        body.child(account.when(!found && !unlimited, |column| {
+            column.child(muted("Account limits unavailable"))
+        }))
     }
 }
 
@@ -970,6 +1706,19 @@ impl Render for AccountView {
             .debug_selector(|| "vnc-account".into())
             .min_w_0()
             .gap_2()
+            .when_some(
+                state
+                    .version_warning
+                    .clone()
+                    .filter(|warning| Some(warning) != state.error.as_ref()),
+                |column, warning| column.child(Label::new(warning).color(Color::Warning)),
+            )
+            .when_some(state.download_url.clone(), |column, url| {
+                column.child(
+                    Button::new("vnc-update-page", "Open Download Page")
+                        .on_click(move |_, _, cx| cx.open_url(url.as_str())),
+                )
+            })
             .when_some(state.account.clone(), |column, summary| {
                 column
                     .child(Label::new(summary).size(LabelSize::Small))
@@ -984,7 +1733,7 @@ impl Render for AccountView {
                     row.child(Label::new(match operation {
                         Operation::Login if state.waiting_for_browser => "Waiting for browser…",
                         Operation::Logout | Operation::Expired => "Signing out…",
-                        Operation::Suspended => "Checking account…",
+                        Operation::Suspended | Operation::Quota => "Checking account…",
                         _ => "Syncing models…",
                     }))
                     .when(state.waiting_for_browser, |row| {
@@ -995,9 +1744,10 @@ impl Render for AccountView {
                             }),
                         )
                     })
-                    .when(operation == Operation::Refresh, |row| {
-                        row.child(button("vnc-logout", "Sign Out", Operation::Logout))
-                    })
+                    .when(
+                        matches!(operation, Operation::Refresh | Operation::Quota),
+                        |row| row.child(button("vnc-logout", "Sign Out", Operation::Logout)),
+                    )
                 } else if state.session.is_some() {
                     row.child(button("vnc-refresh", "Refresh", Operation::Refresh))
                         .child(button("vnc-logout", "Sign Out", Operation::Logout))
@@ -1022,7 +1772,7 @@ mod tests {
     use gpui::TestAppContext;
     use http_client::{FakeHttpClient, Response};
     use language_model::LanguageModelCompletionEvent;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     const TOKEN: &str = "vnc_ais_test_session";
     const CALLBACK: &str = "http://127.0.0.1:41321/callback";
@@ -1085,6 +1835,7 @@ mod tests {
                     let body = serde_json::from_slice::<Value>(&bytes)?;
                     assert_eq!(body["code"], "single-use-code");
                     assert_eq!(body["client_id"], CLIENT_ID);
+                    assert_eq!(body["ide_version"], IDE_VERSION);
                     assert!(
                         body["redirect_uri"]
                             .as_str()
@@ -1231,7 +1982,7 @@ mod tests {
                     serde_json::from_slice::<Value>(&body)?,
                     json!({
                         "grant_type":"authorization_code", "client_id":CLIENT_ID, "code":"one-use",
-                        "code_verifier":verifier, "redirect_uri":CALLBACK
+                        "code_verifier":verifier, "redirect_uri":CALLBACK, "ide_version":IDE_VERSION
                     })
                 );
                 Ok(Response::builder().body(AsyncBody::from(
@@ -1253,6 +2004,69 @@ mod tests {
             .expect("exchange");
         assert_eq!(&*token, TOKEN);
         assert!(validate_token("invalid").is_err());
+    }
+
+    #[test]
+    fn vnc_effort_falls_back_only_when_metadata_is_missing() -> Result<()> {
+        let astra = Model::parse("gpt-6.3-astra", &json!({}));
+        let values = |model: &Model| {
+            model
+                .language_model
+                .supported_effort_levels
+                .iter()
+                .map(|level| level.value.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(values(&astra), ["low", "high", "max"]);
+        let deepseek = Model::parse("deepseek/deepseek-v4-pro", &json!({}));
+        assert_eq!(values(&deepseek), ["low", "high", "max"]);
+        assert_eq!(
+            deepseek
+                .language_model
+                .default_effort_level()
+                .map(|level| level.value.to_string())
+                .as_deref(),
+            Some("high")
+        );
+        for metadata in [
+            json!({"supports_thinking":false}),
+            json!({"supported_reasoning_levels":[]}),
+            json!({"capabilities":{"supports_reasoning":false, "supported_reasoning_efforts":["max"]}}),
+            json!({"supported_reasoning_levels":["ultra"]}),
+        ] {
+            assert!(
+                !Model::parse("gpt-6.3-astra", &metadata)
+                    .language_model
+                    .supports_thinking
+            );
+        }
+        assert!(
+            !Model::parse("unrelated", &json!({}))
+                .language_model
+                .supports_thinking
+        );
+        let explicit = Model::parse(
+            "gpt-6.3-astra",
+            &json!({
+                "capabilities":{"supported_reasoning_efforts":["medium", {"effort":"high"}]}
+            }),
+        );
+        assert_eq!(values(&explicit), ["medium", "high"]);
+        for (enabled, effort, expected) in [
+            (true, "max", Some("max")),
+            (true, "high", Some("high")),
+            (false, "high", None),
+            (true, "ultra", Some("low")),
+        ] {
+            let request = astra.chat_request(LanguageModelRequest {
+                thinking_allowed: enabled,
+                thinking_effort: Some(effort.to_owned()),
+                ..Default::default()
+            })?;
+            let body = serde_json::to_value(request)?;
+            assert_eq!(body["reasoning_effort"].as_str(), expected);
+        }
+        Ok(())
     }
 
     #[test]
@@ -1313,6 +2127,13 @@ mod tests {
                 let revoked = revoked.clone();
                 async move {
                     assert_eq!(request.uri().host(), Some("vncheater.com"));
+                    assert_eq!(
+                        request
+                            .headers()
+                            .get("x-ide-version")
+                            .and_then(|value| value.to_str().ok()),
+                        Some(IDE_VERSION)
+                    );
                     assert_eq!(
                         request
                             .headers()
@@ -1385,13 +2206,196 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn vnc_chat_401_checks_the_account_before_signing_out(cx: &mut TestAppContext) {
+        use language_model::CompletionIntent;
+        for (check_status, check_code, should_sign_out) in [
+            (200, "", false),
+            (401, "session_expired", true),
+            (401, "session_revoked", true),
+            (401, "invalid_api_key", true),
+            (401, "unknown", false),
+            (503, "upstream_timeout", false),
+        ] {
+            let credentials = saved_session();
+            let account_calls = Arc::new(AtomicUsize::new(0));
+            let chat_calls = Arc::new(AtomicUsize::new(0));
+            let client = FakeHttpClient::create({
+                let account_calls = account_calls.clone();
+                let chat_calls = chat_calls.clone();
+                move |request| {
+                    let account_calls = account_calls.clone();
+                    let chat_calls = chat_calls.clone();
+                    async move {
+                        assert_eq!(
+                            request
+                                .headers()
+                                .get("x-ide-client")
+                                .and_then(|value| value.to_str().ok()),
+                            Some(CLIENT_ID)
+                        );
+                        assert_eq!(
+                            request
+                                .headers()
+                                .get("x-ide-version")
+                                .and_then(|value| value.to_str().ok()),
+                            Some(IDE_VERSION)
+                        );
+                        assert_eq!(
+                            request
+                                .headers()
+                                .get("authorization")
+                                .and_then(|value| value.to_str().ok()),
+                            Some("Bearer vnc_ais_test_session")
+                        );
+                        let (status, body) = match request.uri().path() {
+                            "/api/ai/oauth/me" => {
+                                assert_eq!(request.method(), "GET");
+                                if account_calls.fetch_add(1, Ordering::SeqCst) == 0
+                                    || check_status == 200
+                                {
+                                    (200, json!({"user":{"username":"member"}}))
+                                } else {
+                                    (check_status, json!({"error":{"code":check_code}}))
+                                }
+                            }
+                            "/api/ai/v1/models" => (
+                                200,
+                                json!({"data":[{"id":"main","context_window":8192,"max_output_tokens":512}]}),
+                            ),
+                            "/api/ai/v1/chat/completions" => {
+                                let session = request
+                                    .headers()
+                                    .get("session-id")
+                                    .context("Missing session header")?
+                                    .to_str()?;
+                                assert_eq!(session.len(), 64);
+                                assert!(!session.contains("private-thread"));
+                                if chat_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                                    (
+                                        401,
+                                        json!({"error":{"code":"invalid_api_key","message":"private upstream diagnostic"}}),
+                                    )
+                                } else {
+                                    return Ok(Response::builder().header("Content-Type", "text/event-stream").body(AsyncBody::from(
+                                        "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                                    ))?);
+                                }
+                            }
+                            _ => anyhow::bail!("Unexpected request"),
+                        };
+                        Ok(Response::builder()
+                            .status(status)
+                            .body(AsyncBody::from(body.to_string()))?)
+                    }
+                }
+            });
+            let provider = cx.update(|cx| VncProvider::new(client, credentials.clone(), cx));
+            cx.run_until_parked();
+            let model = cx.read(|cx| provider.default_model(cx)).expect("model");
+            let request = |intent| LanguageModelRequest {
+                thread_id: Some("private-thread".into()),
+                intent: Some(intent),
+                ..Default::default()
+            };
+            let intent = if check_status == 200 {
+                CompletionIntent::ThreadSummarization
+            } else {
+                CompletionIntent::UserPrompt
+            };
+            let Err(error) = provider
+                .stream_completion(&model, request(intent), &cx.to_async())
+                .await
+            else {
+                panic!("The model declined the first request");
+            };
+            assert_eq!(error.retry_delay(1), None);
+            let LanguageModelCompletionError::ProviderRejection {
+                category, message, ..
+            } = error
+            else {
+                panic!("Expected a provider error");
+            };
+            assert!(!message.contains("private upstream diagnostic"));
+            assert_eq!(
+                category,
+                if should_sign_out {
+                    ProviderErrorCategory::Authentication
+                } else {
+                    ProviderErrorCategory::Other
+                }
+            );
+            if check_status == 200 {
+                assert!(message.contains("session is active"));
+            } else if !should_sign_out {
+                assert!(message.contains("could not be verified"));
+            }
+            cx.run_until_parked();
+            assert_eq!(chat_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(account_calls.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                cx.read(|cx| provider.is_authenticated(cx)),
+                !should_sign_out
+            );
+            assert_eq!(
+                credentials
+                    .state
+                    .lock()
+                    .keys
+                    .contains_key(CREDENTIAL.as_str()),
+                !should_sign_out
+            );
+            if !should_sign_out {
+                let stream = provider
+                    .stream_completion(
+                        &model,
+                        request(CompletionIntent::UserPrompt),
+                        &cx.to_async(),
+                    )
+                    .await
+                    .expect("manual retry");
+                let events = stream.collect::<Vec<_>>().await;
+                assert!(events.iter().any(|event| matches!(event, Ok(LanguageModelCompletionEvent::Text(text)) if text == "OK")));
+                assert_eq!(chat_calls.load(Ordering::SeqCst), 2);
+                assert_eq!(account_calls.load(Ordering::SeqCst), 2);
+            }
+        }
+    }
+
+    #[gpui::test]
+    async fn vnc_model_metadata_401_keeps_the_verified_session(cx: &mut TestAppContext) {
+        let credentials = saved_session();
+        let client = FakeHttpClient::create(|request| async move {
+            let (status, body) = match request.uri().path() {
+                "/api/ai/oauth/me" => (200, json!({"user":{"username":"member"}})),
+                "/api/ai/v1/models" => (200, json!({"data":[{"id":"main"}]})),
+                "/api/ai/v1/models/main" => (401, json!({"error":{"code":"invalid_api_key"}})),
+                _ => anyhow::bail!("Unexpected request"),
+            };
+            Ok(Response::builder()
+                .status(status)
+                .body(AsyncBody::from(body.to_string()))?)
+        });
+        let provider = cx.update(|cx| VncProvider::new(client, credentials.clone(), cx));
+        cx.run_until_parked();
+        assert!(cx.read(|cx| provider.is_authenticated(cx)));
+        assert!(
+            credentials
+                .state
+                .lock()
+                .keys
+                .contains_key(CREDENTIAL.as_str())
+        );
+    }
+
+    #[gpui::test]
     async fn vnc_chat_errors_invalidate_only_the_affected_session(cx: &mut TestAppContext) {
         use ProviderErrorCategory::*;
         for (status, code, category, retry) in [
-            (401, "session_expired", Authentication, None),
             (403, "ai_access_revoked", Permission, None),
             (403, "ai_suspended", Permission, None),
             (402, "budget_exceeded", PaymentRequired, None),
+            (426, "ide_version_mismatch", InvalidRequest, None),
+            (422, "unsupported_image", InvalidRequest, None),
             (429, "rate_limit_exceeded", RateLimit, Some(17)),
             (503, "upstream_timeout", Overloaded, Some(5)),
         ] {
@@ -1435,7 +2439,7 @@ mod tests {
                 "{code}"
             );
             cx.run_until_parked();
-            let revoked = status == 401 || code == "ai_access_revoked";
+            let revoked = code == "ai_access_revoked";
             assert_eq!(
                 credentials
                     .state
@@ -1447,6 +2451,12 @@ mod tests {
             assert_eq!(
                 cx.read(|cx| provider.is_authenticated(cx)),
                 !revoked && code != "ai_suspended"
+            );
+            assert_eq!(
+                provider
+                    .state
+                    .read_with(cx, |state, _| state.version_warning.is_some()),
+                status == 426
             );
             if code == "ai_suspended" {
                 cx.update(|cx| provider.refresh_models(cx));
@@ -1495,7 +2505,7 @@ mod tests {
             assert!(
                 provider
                     .invalidated
-                    .unbounded_send((old_session.clone(), operation))
+                    .unbounded_send((old_session.clone(), SessionEvent::Update(operation)))
                     .is_ok()
             );
             cx.run_until_parked();
@@ -1625,6 +2635,325 @@ mod tests {
         let storage = credentials.state.lock();
         assert!(!storage.keys.contains_key(CREDENTIAL.as_str()));
         assert!(storage.keys.contains_key("VNC"));
+    }
+
+    #[gpui::test]
+    async fn vnc_version_notice_preserves_session_and_stops_incompatible_requests(
+        cx: &mut TestAppContext,
+    ) {
+        let credentials = saved_session();
+        let client = FakeHttpClient::create(move |request| async move {
+            let body = match request.uri().path() {
+                "/api/ai/oauth/me" => json!({}),
+                "/api/ai/v1/models" => {
+                    json!({"data":[{"id":"main","max_tokens":8192,"max_output_tokens":512}]})
+                }
+                "/api/ai/client-info" => {
+                    assert!(request.headers().get("Authorization").is_none());
+                    json!({"client_version":{"is_allowed":false,"latest_version":"1.1.0","download_url":"https://vncheater.com/downloads/ide"}})
+                }
+                _ => anyhow::bail!("Unexpected request"),
+            };
+            Ok(Response::builder().body(AsyncBody::from(body.to_string()))?)
+        });
+        let provider =
+            cx.update(|cx| VncProvider::new(client, credentials.clone(), cx).check_version(cx));
+        cx.run_until_parked();
+        let model = cx.read(|cx| provider.default_model(cx)).expect("model");
+        let result = provider
+            .stream_completion(&model, LanguageModelRequest::default(), &cx.to_async())
+            .await;
+        assert!(matches!(
+            result,
+            Err(LanguageModelCompletionError::ProviderRejection {
+                status: Some(http_client::http::StatusCode::UPGRADE_REQUIRED),
+                ..
+            })
+        ));
+        assert!(
+            credentials
+                .state
+                .lock()
+                .keys
+                .contains_key(CREDENTIAL.as_str())
+        );
+        assert!(
+            provider
+                .state
+                .read_with(cx, |state, _| state.download_url.is_some())
+        );
+        assert!(download_url(&json!({"download_url":"file:///test"})).is_none());
+    }
+
+    #[test]
+    fn vnc_unlimited_spending_keeps_zero_and_missing_totals_distinct() {
+        let profile = json!({
+            "quotas":{"total":{"enabled":false,"spent_usd":"42.56"},
+                "monthly":{"enabled":false,"spent_usd":0}},
+            "usage":{"today_usd":0.000051},
+            "model_access":{"rules":[
+                {"model_id":"first","unlimited":true,"total_usd":0},
+                {"model_id":"deepseek/first","unlimited":true,"total_usd":8.6}
+            ]}
+        });
+        let quota = QuotaSnapshot::from_profile(&profile);
+        assert_eq!(quota.total, Some(42.56));
+        assert_eq!(quota.month, Some(0.));
+        assert_eq!(quota.today.map(format_usd).as_deref(), Some("$0.000051"));
+        assert_eq!(format_usd(0.), "$0.00");
+        assert_eq!(format_usd(0.0000001), "<$0.000001");
+        assert_eq!(format_usd(7.9), "$7.90");
+        assert_eq!(
+            quota.model_total(&Model::parse("first", &json!({}))),
+            Some(0.)
+        );
+        assert_eq!(
+            quota.model_total(&Model::parse("deepseek/first", &json!({}))),
+            Some(8.6)
+        );
+        assert_eq!(
+            quota.model_total(&Model::parse("missing", &json!({}))),
+            None
+        );
+        let missing =
+            QuotaSnapshot::from_profile(&json!({"usage":{"monthly_usd":null,"total_usd":"NaN"}}));
+        assert_eq!(
+            (missing.total, missing.month, missing.today),
+            (None, None, None)
+        );
+    }
+
+    #[gpui::test]
+    async fn vnc_usage_failure_preserves_dashboard_and_catalog_totals(_cx: &mut TestAppContext) {
+        let client = FakeHttpClient::create(|request| async move {
+            assert_eq!(request.uri().query(), Some("period=all&limit=0"));
+            Ok(Response::builder().status(401).body(AsyncBody::default())?)
+        });
+        let mut quota = QuotaSnapshot::from_profile(&json!({
+            "usage":{"today_usd":0, "monthly_usd":1.2, "total_usd":6.8}
+        }));
+        let model = Model::parse(
+            "main",
+            &json!({"user_quota":{"unlimited":true, "total_usd":0.07}}),
+        );
+        quota
+            .fill_missing(client.as_ref(), TOKEN, &model.language_model.id)
+            .await;
+        assert!(quota.usage_failed);
+        assert_eq!(quota.total, Some(6.8));
+        assert_eq!(quota.model_total(&model), Some(0.07));
+    }
+
+    #[gpui::test]
+    async fn vnc_quota_fetches_missing_periods_without_overwriting_reported_costs(
+        cx: &mut TestAppContext,
+    ) {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let client = FakeHttpClient::create({
+            let requests = requests.clone();
+            move |request| {
+                let requests = requests.clone();
+                async move {
+                    let data = match request.uri().path() {
+                        "/api/ai/oauth/me" => json!({
+                            "usage":{"today_usd":0},
+                            "model_access":{"rules":[{"model_id":"other","total_usd":3.5}]}
+                        }),
+                        "/api/ai/v1/models" => json!({"data":[
+                            {"id":"main","max_tokens":8192,"max_output_tokens":512,
+                            "user_quota":{"unlimited":true,"total_usd":1.}}
+                        ]}),
+                        "/api/ai/oauth/usage" => {
+                            requests.fetch_add(1, Ordering::SeqCst);
+                            match request.uri().query() {
+                                Some("period=all&limit=0") => json!({
+                                    "period":"all", "summary":{"cost_total_usd":29.},
+                                    "by_model":[
+                                        {"model":"other","cost_total_usd":4.},
+                                        {"model":"main","cost_total_usd":2.55}
+                                    ]
+                                }),
+                                Some("period=month&limit=0") => {
+                                    json!({"period":"month","summary":{"cost_total_usd":7.5}})
+                                }
+                                _ => anyhow::bail!("Unexpected usage period"),
+                            }
+                        }
+                        "/api/ai/oauth/revoke" => json!({"revoked":true}),
+                        _ => anyhow::bail!("Unexpected request"),
+                    };
+                    Ok(Response::builder().body(AsyncBody::from(data.to_string()))?)
+                }
+            }
+        });
+        let provider = cx.update(|cx| VncProvider::new(client, saved_session(), cx));
+        cx.run_until_parked();
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        let model = LanguageModelId("main".into());
+        let _view = cx.update(|cx| provider.quota_view(&model, cx));
+        cx.run_until_parked();
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        provider.state.read_with(cx, |state, _| {
+            let quota = &state.quota;
+            assert!(!quota.usage_failed);
+            assert_eq!(
+                (quota.total, quota.month, quota.today),
+                (Some(29.), Some(7.5), Some(0.))
+            );
+            let selected = state.models.first().expect("selected model");
+            assert_eq!(quota.model_total(selected), Some(2.55));
+            assert_eq!(quota.model_totals.get("other"), Some(&3.5));
+            assert!(
+                quota
+                    .model_quota(selected)
+                    .is_some_and(|limits| limits["unlimited"] == true)
+            );
+        });
+        provider
+            .state
+            .update(cx, |state, cx| state.run(Operation::Logout, cx));
+        cx.run_until_parked();
+        provider.state.read_with(cx, |state, _| {
+            assert!(state.session.is_none() && state.models.is_empty());
+            assert!(state.quota.total.is_none() && state.quota.model_totals.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    async fn vnc_quota_refresh_uses_dashboard_rules(cx: &mut TestAppContext) {
+        let loaded = Arc::new(AtomicBool::new(false));
+        let client = FakeHttpClient::create(move |request| {
+            let loaded = loaded.clone();
+            async move {
+                let body = match request.uri().path() {
+                    "/api/ai/oauth/me" => json!({
+                        "usage":{"today_usd":0.08,"monthly_usd":5.,"total_usd":60.},
+                        "quotas":{"monthly":{"limit_usd":20.,"remaining_usd":15.}},
+                        "model_access":{"rules":[{"model_id":"main","total_remaining_usd":3.,
+                            "total_usd":if loaded.load(Ordering::SeqCst) { 12. } else { 10. }}]}
+                    }),
+                    "/api/ai/v1/models" => {
+                        assert!(!loaded.swap(true, Ordering::SeqCst));
+                        json!({"data":[{"id":"main","max_tokens":8192,"max_output_tokens":512}]})
+                    }
+                    _ => anyhow::bail!("Unexpected route"),
+                };
+                Ok(Response::builder().body(AsyncBody::from(body.to_string()))?)
+            }
+        });
+        let provider = cx.update(|cx| VncProvider::new(client, saved_session(), cx));
+        cx.run_until_parked();
+        assert_eq!(
+            provider
+                .state
+                .read_with(cx, |state, _| state.quota.model_totals.get("main").copied()),
+            Some(10.)
+        );
+        let _view = cx.update(|cx| provider.quota_view(&LanguageModelId("main".into()), cx));
+        cx.run_until_parked();
+        provider.state.read_with(cx, |state, _| {
+            assert!(state.error.is_none());
+            assert!(!state.quota.usage_failed);
+            assert_eq!(state.quota.model_totals.get("main"), Some(&12.));
+            assert_eq!(state.quota.limits["monthly"]["remaining_usd"], 15.);
+            let quota = state
+                .models
+                .first()
+                .and_then(|model| state.quota.model_quota(model));
+            assert_eq!(
+                quota.and_then(|quota| quota["total_remaining_usd"].as_f64()),
+                Some(3.)
+            );
+        });
+    }
+
+    #[test]
+    fn vnc_sends_image_parts() -> Result<()> {
+        use language_model::{
+            LanguageModelImage, LanguageModelRequestMessage, MessageContent, Role,
+        };
+        let image = LanguageModelImage {
+            source: "aGVsbG8=".into(),
+        };
+        let expected = image.to_base64_url();
+        let model = Model::parse("vision", &json!({"input_modalities":["image","text"]}));
+        let request = model.chat_request(LanguageModelRequest {
+            messages: vec![LanguageModelRequestMessage {
+                role: Role::User,
+                content: vec![
+                    MessageContent::Text("Describe this".into()),
+                    MessageContent::Image(image),
+                ],
+                cache: false,
+                reasoning_details: None,
+            }],
+            ..Default::default()
+        })?;
+        let messages = serde_json::to_value(request.messages)?;
+        assert_eq!(messages[0]["content"][1]["image_url"]["url"], expected);
+        Ok(())
+    }
+
+    #[test]
+    fn vnc_sends_read_file_images() -> Result<()> {
+        use language_model::{
+            LanguageModelImage, LanguageModelRequestMessage, LanguageModelToolResult,
+            LanguageModelToolResultContent, MessageContent, Role,
+        };
+        let image = LanguageModelImage {
+            source: "AP8=".into(),
+        };
+        let expected = image.to_base64_url();
+        let model = Model::parse("vision", &json!({"supports_images":true}));
+        let request = model.chat_request(LanguageModelRequest {
+            messages: vec![LanguageModelRequestMessage {
+                role: Role::User,
+                content: vec![MessageContent::ToolResult(LanguageModelToolResult {
+                    tool_use_id: "file".into(),
+                    tool_name: "read_file".into(),
+                    is_error: false,
+                    content: vec![LanguageModelToolResultContent::Image(image)],
+                    output: None,
+                    loaded_tools: Vec::new(),
+                })],
+                cache: false,
+                reasoning_details: None,
+            }],
+            ..Default::default()
+        })?;
+        let messages = serde_json::to_value(request.messages)?;
+        assert_eq!(messages[0]["tool_call_id"], "file");
+        assert_eq!(messages[0]["content"][0]["image_url"]["url"], expected);
+        Ok(())
+    }
+
+    #[test]
+    fn quota_scopes_and_model_overrides() -> Result<()> {
+        let account =
+            json!({"limit_usd": 5.0, "spent_usd": 1.25, "resets_at":"2027-01-01T00:00:00Z"});
+        let line = QuotaLine::parse("Monthly", &account, "").context("missing account quota")?;
+        assert_eq!(line.remaining, 3.75);
+        assert!(line.reset.is_some());
+        let model = json!({"window_limit_usd": 2.0, "window_remaining_usd": 0.0});
+        assert_eq!(
+            QuotaLine::parse("Rolling", &model, "window_")
+                .context("missing window")?
+                .remaining,
+            0.
+        );
+        assert!(QuotaLine::parse("Total", &model, "total_").is_none());
+        assert!(!ApiError::new(426, b"", None).revoked);
+        assert!(
+            Model::parse("GPT-6.1-Sol", &json!({}))
+                .language_model
+                .supports_images
+        );
+        assert!(
+            !Model::parse("GPT-6.1-Sol", &json!({"supports_vision":false}))
+                .language_model
+                .supports_images
+        );
+        Ok(())
     }
 
     #[test]

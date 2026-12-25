@@ -507,6 +507,9 @@ pub trait LanguageModelProvider: LanguageModelClient {
     fn is_authenticated(&self, cx: &App) -> bool;
     fn authenticate(&self, cx: &mut App) -> Task<Result<(), AuthenticateError>>;
     fn refresh_models(&self, _cx: &mut App) {}
+    fn quota_view(&self, _model: &LanguageModelId, _cx: &mut App) -> Option<gpui::AnyView> {
+        None
+    }
     fn settings_view(&self, cx: &mut App) -> Option<ProviderSettingsView>;
 
     fn set_api_key(&self, _key: Option<String>, _cx: &mut App) -> Task<Result<()>> {

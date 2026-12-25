@@ -14729,7 +14729,7 @@ mod tests {
         cx.executor().run_until_parked();
         assert_eq!(
             cx.window_title().as_deref(),
-            Some("DeepSeek — root1, root2")
+            Some("DeepSeek Focus — root1, root2")
         );
 
         let item = cx.new(|cx| {
@@ -14747,7 +14747,7 @@ mod tests {
         let expected_file_path = path!("/root1/src/one.txt");
         assert_eq!(
             cx.window_title().as_deref(),
-            Some(format!("DeepSeek — root1, root2 — one — {expected_file_path}").as_str())
+            Some(format!("DeepSeek Focus — root1, root2 — one — {expected_file_path}").as_str())
         );
     }
 

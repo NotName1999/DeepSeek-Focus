@@ -136,6 +136,7 @@ pub struct MarkdownStyle {
     /// Show link destinations and image alt text in labels rather than interactive content.
     pub links_as_text: bool,
     pub table_columns_min_size: bool,
+    pub agent_table: bool,
     pub soft_break_as_hard_break: bool,
     pub rounded_images: bool,
     /// Theme used for palette lookups during rendering. Falls back to the
@@ -170,6 +171,7 @@ impl Default for MarkdownStyle {
             prevent_mouse_interaction: false,
             links_as_text: false,
             table_columns_min_size: false,
+            agent_table: false,
             soft_break_as_hard_break: false,
             rounded_images: true,
             theme: None,
@@ -317,6 +319,13 @@ impl MarkdownStyle {
                     ..Default::default()
                 }),
                 ..Default::default()
+            },
+            agent_table: matches!(font, MarkdownFont::Agent),
+            table_columns_min_size: matches!(font, MarkdownFont::Agent),
+            table_cell_padding: if matches!(font, MarkdownFont::Agent) {
+                point(px(12.), px(8.))
+            } else {
+                point(px(4.), px(2.))
             },
             soft_break_as_hard_break: matches!(font, MarkdownFont::Agent),
             heading_level_styles: matches!(font, MarkdownFont::Agent).then_some(
@@ -3298,9 +3307,21 @@ impl Element for MarkdownElement {
                                         this.grid_cols_max_content(column_count as u16)
                                     })
                                     .mb_2()
-                                    .border(px(1.5))
-                                    .border_color(colors.border)
-                                    .rounded_sm()
+                                    .map(|table| {
+                                        if self.style.agent_table {
+                                            table
+                                                .mt_1()
+                                                .border_1()
+                                                .rounded_lg()
+                                                .border_color(colors.border)
+                                                .bg(colors.surface_background)
+                                        } else {
+                                            table
+                                                .border(px(1.5))
+                                                .border_color(colors.border)
+                                                .rounded_sm()
+                                        }
+                                    })
                                     .restrict_scroll_to_axis()
                                     .custom_scrollbars(
                                         Scrollbars::new(ScrollAxes::Horizontal)
@@ -3345,14 +3366,30 @@ impl Element for MarkdownElement {
                                 .flex()
                                 .flex_col()
                                 .h_full()
-                                .when(col_index > 0, |this| this.border_l_1())
+                                .when(!self.style.agent_table && col_index > 0, |this| {
+                                    this.border_l_1()
+                                })
                                 .when(row_index > 0, |this| this.border_t_1())
                                 .border_color(colors.border)
                                 .px(self.style.table_cell_padding.x)
                                 .py(self.style.table_cell_padding.y)
-                                .when(is_header, |this| this.bg(colors.title_bar_background))
-                                .when(!is_header && row_index % 2 == 1, |this| {
-                                    this.bg(colors.panel_background)
+                                .map(|cell| {
+                                    if self.style.agent_table {
+                                        cell.border_color(colors.border.opacity(0.55))
+                                            .when(is_header, |cell| {
+                                                cell.bg(colors.text_accent.opacity(0.09))
+                                            })
+                                            .when(!is_header && row_index % 2 == 0, |cell| {
+                                                cell.bg(colors.text.opacity(0.032))
+                                            })
+                                    } else {
+                                        cell.when(is_header, |cell| {
+                                            cell.bg(colors.title_bar_background)
+                                        })
+                                        .when(!is_header && row_index % 2 == 1, |cell| {
+                                            cell.bg(colors.panel_background)
+                                        })
+                                    }
                                 });
 
                             cell_div = match alignment {
@@ -6951,6 +6988,30 @@ mod tests {
                     bounds.right()
                 );
             }
+        }
+    }
+
+    #[gpui::test]
+    fn focus_agent_table_fills_message(cx: &mut TestAppContext) {
+        ensure_theme_initialized(cx);
+        struct TableView(Entity<Markdown>);
+        impl Render for TableView {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let style = MarkdownStyle::themed(MarkdownFont::Agent, window, cx);
+                assert!(style.table_cell_padding.y >= px(6.));
+                div()
+                    .size_full()
+                    .child(MarkdownElement::new(self.0.clone(), style))
+            }
+        }
+        let source = "| Name | Value |\n| :--- | ---: |\n| Tiếng Việt | `42` |\n| [Link](https://example.org) | 7 |";
+        let markdown = cx.new(|cx| Markdown::new(source.into(), None, None, cx));
+        let (_, cx) = cx.add_window_view(|_, _| TableView(markdown));
+        for width in [320., 736.] {
+            cx.simulate_resize(size(px(width), px(300.)));
+            cx.run_until_parked();
+            let table = cx.debug_bounds("markdown_table").expect("agent table");
+            assert!((table.size.width - px(width)).abs() <= px(2.), "{table:?}");
         }
     }
 

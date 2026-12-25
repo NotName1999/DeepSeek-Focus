@@ -1703,7 +1703,13 @@ impl ConversationView {
         });
 
         let count = thread.read(cx).entries().len();
-        let list_state = ListState::new(0, gpui::ListAlignment::Top, px(2048.0));
+        // Measuring two screens of offscreen tool cards on every width change stalls resizing.
+        let overdraw = if workspace::video_skin::installed(cx) {
+            (window.viewport_size().height * 0.75).clamp(px(360.), px(960.))
+        } else {
+            px(2048.)
+        };
+        let list_state = ListState::new(0, gpui::ListAlignment::Top, overdraw);
         list_state.set_follow_mode(gpui::FollowMode::Tail);
         list_state.set_item_measurement_readiness({
             let thread = thread.downgrade();
@@ -4677,7 +4683,67 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
-    async fn vnc_full_access_button_requires_confirmation_and_resets(cx: &mut TestAppContext) {
+    async fn vnc_rejected_image_retries_after_manual_model_selection(cx: &mut TestAppContext) {
+        let (conversation, native, provider, cx) = setup_native_thread(cx).await;
+        add_to_workspace_with_size(conversation.clone(), true, cx);
+        let view = active_thread(&conversation, cx);
+        let thread = view.read_with(cx, |view, _| view.thread.clone());
+        let first = provider.update_model("fake", |model| model.supports_images = true);
+        native.update(cx, |thread, cx| thread.set_model(first.clone(), cx));
+        let acp_v1::ContentBlock::Image(image) = png_image() else {
+            panic!("expected image fixture");
+        };
+        let input = acp_v2::ContentBlock::Image(acp_v2::ImageContent::new(image.data, "image/png"));
+        thread
+            .update(cx, |thread, cx| {
+                thread.send(vec!["Describe".into(), input], cx)
+            })
+            .await
+            .expect("image accepted");
+        cx.run_until_parked();
+        let includes_image = |request: &language_model::LanguageModelRequest| {
+            request
+                .messages
+                .iter()
+                .flat_map(|message| &message.content)
+                .any(|part| matches!(part, language_model::MessageContent::Image(_)))
+        };
+        let request = provider
+            .pending_completions_for(&first)
+            .into_iter()
+            .find(includes_image)
+            .expect("image sent");
+        provider.send_error(
+            &first,
+            &request,
+            LanguageModelCompletionError::from_provider_response(
+                language_model::VNC_PROVIDER_NAME,
+                Some(http_client::StatusCode::UNPROCESSABLE_ENTITY),
+                None,
+                "This model rejected the image.".into(),
+                None,
+                ProviderErrorCategory::InvalidRequest,
+            ),
+        );
+        provider.end_stream(&first, &request);
+        cx.run_until_parked();
+        let next = provider.update_model("vision", |model| model.supports_images = true);
+        assert!(provider.pending_completions_for(&next).is_empty());
+        native.update(cx, |thread, cx| thread.set_model(next.clone(), cx));
+        cx.run_until_parked();
+        view.update(cx, |view, cx| view.retry_generation(cx));
+        cx.run_until_parked();
+        let retried = provider
+            .pending_completions_for(&next)
+            .into_iter()
+            .find(includes_image)
+            .expect("image kept for retry");
+        provider.end_stream(&next, &retried);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn vnc_full_access_popover_toggles_and_resets(cx: &mut TestAppContext) {
         let (view, thread, _provider, cx) = setup_native_thread(cx).await;
         add_to_workspace_with_size(view, true, cx);
         let click_permissions = |cx: &mut VisualTestContext| {
@@ -4689,21 +4755,18 @@ pub(crate) mod tests {
             cx.run_until_parked();
         };
         assert!(!thread.read_with(cx, |thread, cx| thread.full_access(cx)));
-        click_permissions(cx);
-        assert!(cx.has_pending_prompt());
-        cx.simulate_prompt_answer("Cancel");
-        cx.run_until_parked();
-        assert!(!thread.read_with(cx, |thread, cx| thread.full_access(cx)));
-        click_permissions(cx);
-        cx.simulate_prompt_answer("Enable Full Access");
-        cx.run_until_parked();
+        let select_access = |cx: &mut VisualTestContext, selector: &'static str| {
+            click_permissions(cx);
+            assert!(!cx.has_pending_prompt());
+            let bounds = cx.debug_bounds(selector).expect("access option");
+            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+        };
+        select_access(cx, "MENU_ITEM-Enable Full Access");
         assert!(thread.read_with(cx, |thread, cx| thread.full_access(cx)));
-        click_permissions(cx);
-        assert!(!cx.has_pending_prompt());
+        select_access(cx, "MENU_ITEM-Turn Off Full Access");
         assert!(!thread.read_with(cx, |thread, cx| thread.full_access(cx)));
-        click_permissions(cx);
-        cx.simulate_prompt_answer("Enable Full Access");
-        cx.run_until_parked();
+        select_access(cx, "MENU_ITEM-Enable Full Access");
         thread.update(cx, |thread, cx| {
             assert!(thread.full_access(cx));
             thread.set_profile(agent_settings::AgentProfileId("ask".into()), cx);
@@ -4774,6 +4837,154 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn vnc_unlimited_quota_shows_selected_model_and_account_spending(
+        cx: &mut TestAppContext,
+    ) {
+        use language_model::{LanguageModelProvider as _, LanguageModelRegistry};
+        use language_models::provider::vnc::VncProvider;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (conversation, thread, _fake, cx) = setup_native_thread(cx).await;
+        cx.simulate_resize(size(px(1320.), px(800.)));
+        let editor = message_editor(&conversation, cx);
+        add_to_workspace_with_size(conversation, true, cx);
+        let checks = Arc::new(AtomicUsize::new(0));
+        let http = http_client::FakeHttpClient::create({
+            let checks = checks.clone();
+            move |request| {
+                let checks = checks.clone();
+                async move {
+                    if request.uri().path() == "/api/ai/oauth/me" {
+                        checks.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let body = match request.uri().path() {
+                        "/api/ai/oauth/me" => json!({
+                            "quotas": {
+                                "window":{"enabled":false}, "monthly":{"enabled":false}, "total":{"enabled":false}
+                            },
+                            "usage":{"today_usd":0.00125, "monthly_usd":13.20, "total_usd":152.36},
+                            "model_access":{"rules":[
+                                {"model_id":"other","total_usd":1.2},
+                                {"model_id":"gpt-6.3-astra","unlimited":true,"total_usd":6.75}
+                            ]}
+                        }),
+                        "/api/ai/v1/models" => json!({"data":[
+                            {"id":"gpt-6.3-astra", "display_name":"GPT-6.3 Astra", "max_tokens":8192, "max_output_tokens":512}
+                        ]}),
+                        _ => anyhow::bail!("Unexpected request"),
+                    };
+                    Ok(http_client::Response::builder().body(body.to_string().into())?)
+                }
+            }
+        });
+        let provider = cx.update(|_, cx| {
+            let provider = Arc::new(VncProvider::test(http, cx));
+            LanguageModelRegistry::global(cx).update(cx, |registry, cx| {
+                registry.register_provider(provider.clone(), cx);
+            });
+            provider
+        });
+        cx.run_until_parked();
+        thread.update(cx, |thread, cx| {
+            thread.set_model(provider.default_model(cx).expect("Astra in catalog"), cx);
+        });
+        cx.focus(&editor);
+        cx.run_until_parked();
+        let initial_checks = checks.load(Ordering::SeqCst);
+        let button = cx.debug_bounds("thread-quota").expect("quota button");
+        cx.simulate_mouse_move(button.center(), None, gpui::Modifiers::default());
+        cx.simulate_click(button.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(
+            checks.load(Ordering::SeqCst) > initial_checks,
+            "click did not trigger a refresh at {button:?}"
+        );
+        for _ in 0..2 {
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.run_until_parked();
+        }
+        let popup = cx.debug_bounds("vnc-quota").expect("quota popup");
+        let mut previous_bottom = popup.top();
+        for selector in [
+            "quota-Model total-$6.75",
+            "quota-Account total-$152.36",
+            "quota-Today-$0.00125",
+            "quota-This month-$13.20",
+        ] {
+            let row = cx.debug_bounds(selector).expect(selector);
+            assert!(row.top() >= previous_bottom && row.bottom() <= popup.bottom());
+            assert!(row.left() >= popup.left() && row.right() <= popup.right());
+            assert!(row.size.height > px(0.));
+            previous_bottom = row.bottom();
+        }
+    }
+
+    #[gpui::test]
+    async fn vnc_thinking_effort_can_be_picked_and_cycled_while_off(cx: &mut TestAppContext) {
+        let (conversation, thread, provider, cx) = setup_native_thread(cx).await;
+        add_to_workspace_with_size(conversation.clone(), true, cx);
+        let view = active_thread(&conversation, cx);
+        let editor = view.read_with(cx, |view, _| view.message_editor.clone());
+        let model = provider.update_model("fake", |model| {
+            model.supports_thinking = true;
+            model.supports_disabling_thinking = true;
+            model.supported_effort_levels = [("low", "Low"), ("high", "High")]
+                .map(|(value, name)| language_model::LanguageModelEffortLevel {
+                    name: name.into(),
+                    value: value.into(),
+                    is_default: value == "low",
+                    supports_disabling_thinking: None,
+                })
+                .into();
+        });
+        thread.update(cx, |thread, cx| {
+            thread.set_model(model, cx);
+            thread.set_thinking_enabled(false, cx);
+            thread.set_thinking_effort(None, cx);
+        });
+        let mut selection = thread_model_selection(&thread, cx);
+        selection["enable_thinking"] = json!(false);
+        let settings = write_agent_settings(
+            &thread,
+            json!({"default_model":selection,"favorite_models":[selection]}),
+            cx,
+        )
+        .await;
+        cx.run_until_parked();
+        cx.focus(&editor);
+        cx.dispatch_action(ToggleThinkingEffortMenu);
+        cx.run_until_parked();
+        let high = cx
+            .debug_bounds("MENU_ITEM-High")
+            .expect("effort menu while off");
+        assert!(!thread.read_with(cx, |thread, _| thread.thinking_enabled()));
+        cx.simulate_click(high.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        let saved = saved_agent_settings(&settings).await;
+        for model in [&saved["default_model"], &saved["favorite_models"][0]] {
+            assert_eq!(model["enable_thinking"], true);
+            assert_eq!(model["effort"], "high");
+        }
+        cx.focus(&editor);
+        cx.dispatch_action(ToggleThinkingMode);
+        cx.run_until_parked();
+        thread.read_with(cx, |thread, _| {
+            assert!(!thread.thinking_enabled());
+            assert_eq!(thread.thinking_effort().map(String::as_str), Some("high"));
+        });
+        let before = saved_agent_settings(&settings).await;
+        assert_eq!(before["default_model"]["enable_thinking"], false);
+        thread.update(cx, |thread, cx| thread.mark_thread_only(cx));
+        cx.dispatch_action(CycleThinkingEffort);
+        cx.run_until_parked();
+        thread.read_with(cx, |thread, _| {
+            assert!(thread.thinking_enabled());
+            assert_eq!(thread.thinking_effort().map(String::as_str), Some("low"));
+        });
+        assert_eq!(saved_agent_settings(&settings).await, before);
+    }
+
+    #[gpui::test]
     async fn test_picking_thinking_effort_saves_it_unless_the_thread_is_thread_only(
         cx: &mut TestAppContext,
     ) {
@@ -4805,6 +5016,7 @@ pub(crate) mod tests {
             );
             native_thread.read_with(cx, |thread, _cx| {
                 assert_eq!(thread.is_thread_only(), expected_thread_only);
+                assert!(thread.thinking_enabled());
                 assert_eq!(thread.thinking_effort().map(String::as_str), Some(effort));
             });
         }
@@ -14284,7 +14496,7 @@ pub(crate) mod tests {
         });
         cx.run_until_parked();
         assert_eq!(top(cx), settled);
-        assert!(cx.debug_bounds("focus-tool-preview-1").is_some());
+        assert!(cx.debug_bounds("completed-tool-1").is_some());
         assert!(cx.debug_bounds("focus-tool-preview-2").is_none());
         cx.update(|_, cx| cx.set_reduce_motion(true));
         start("third", cx);
@@ -14319,7 +14531,7 @@ pub(crate) mod tests {
             ), cx).expect("read file");
             thread.upsert_wire_tool_call(
                 acp_v2::ToolCallUpdate::new("command")
-                    .title("Run command")
+                    .title(format!("Run command\n{}", "long line\n".repeat(80)))
                     .kind(acp_v2::ToolKind::Execute)
                     .status(acp_v2::ToolCallStatus::InProgress)
                     .content(vec![acp_v2::ToolCallContent::Terminal(acp_v2::Terminal::new("display"))]),
@@ -14334,15 +14546,28 @@ pub(crate) mod tests {
         };
         frame(cx);
         let preview = cx
-            .debug_bounds("focus-code-0-true")
-            .expect("highlighted code preview");
-        let card_preview = cx
-            .debug_bounds("focus-tool-preview-0")
-            .expect("read preview");
-        assert_eq!(
-            card_preview.size.height,
-            preview.size.height + gpui::px(16.)
-        );
+            .debug_bounds("completed-tool-0")
+            .expect("compact file row");
+        assert_eq!(preview.size.height, gpui::px(34.));
+        let command = cx.debug_bounds("command-scroll").expect("long command");
+        let maximum = cx.update(|window, _| window.rem_size() * 10.);
+        assert!(command.size.height > px(0.) && command.size.height <= maximum + px(1.));
+        let command_scroll = view.read_with(cx, |view, cx| {
+            view.entry_view_state
+                .read(cx)
+                .entry(1)
+                .and_then(|entry| entry.command_scroll())
+                .cloned()
+                .expect("command scroll")
+        });
+        cx.simulate_event(gpui::ScrollEvent {
+            position: command.center(),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-64.))),
+            ..Default::default()
+        });
+        frame(cx);
+        assert!(command_scroll.offset().y < px(0.));
+        assert!(cx.debug_bounds("focus-code-0-true").is_none());
         assert!(cx.debug_bounds("focus-code-0-false").is_none());
         assert!(cx.debug_bounds("focus-agent-label-0").is_some());
         assert!(cx.debug_bounds("focus-agent-label-1").is_none());
@@ -14395,7 +14620,14 @@ pub(crate) mod tests {
                     .expect("finish terminal");
             });
             frame(cx);
-            assert!(cx.debug_bounds("focus-tool-preview-1").is_some());
+            assert_eq!(
+                cx.debug_bounds("completed-tool-1").is_some(),
+                exit_code == 0
+            );
+            assert_eq!(
+                cx.debug_bounds("focus-tool-preview-1").is_some(),
+                exit_code != 0
+            );
             assert_eq!(
                 cx.debug_bounds("terminal-tool-failed-Some(7)").is_some(),
                 exit_code != 0
@@ -14422,6 +14654,284 @@ pub(crate) mod tests {
                     .is_tool_call_expanded(&"command".into())
             );
         });
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    async fn focus_read_scroll_stays_inside_a_long_thread(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(workspace::video_skin::use_test_preferences);
+        let (conversation, cx) =
+            setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        cx.simulate_resize(size(px(1180.), px(780.)));
+        add_to_workspace_with_size(conversation.clone(), true, cx);
+        let view = active_thread(&conversation, cx);
+        let thread = view.read_with(cx, |view, _| view.thread.clone());
+        let draft = message_editor(&conversation, cx);
+        let source = (1..=4096)
+            .map(|number| {
+                let line = if number == 200 {
+                    "x".repeat(5200)
+                } else {
+                    "a".repeat(233)
+                };
+                format!("{number:6}\tTiếng Việt {line}\n")
+            })
+            .collect::<String>();
+        thread.update(cx, |thread, cx| {
+            for index in 0..41 {
+                let content = if index == 20 {
+                    format!("```text\n{source}```\n")
+                } else {
+                    "short".to_string()
+                };
+                thread
+                    .handle_session_update(
+                        acp_v1::SessionUpdate::ToolCall(
+                            acp_v1::ToolCall::new(
+                                acp_v1::ToolCallId::new(format!("file-{index}")),
+                                "Read file `a.txt`",
+                            )
+                            .kind(acp_v1::ToolKind::Read)
+                            .status(acp_v1::ToolCallStatus::Completed)
+                            .content(vec![content.into()]),
+                        ),
+                        cx,
+                    )
+                    .expect("insert tool");
+            }
+        });
+        let frame = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_millis(400));
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.run_until_parked();
+        };
+        frame(cx);
+        view.update(cx, |view, cx| view.scroll_to_entry(20, cx));
+        frame(cx);
+        let row = cx
+            .debug_bounds("completed-tool-20")
+            .expect("collapsed read");
+        cx.simulate_click(row.center(), gpui::Modifiers::default());
+        frame(cx);
+        frame(cx);
+        let focus = draft.update_in(cx, |editor, window, cx| {
+            editor.set_text("Keep this draft", window, cx);
+            let focus = editor.focus_handle(cx);
+            window.focus(&focus, cx);
+            focus
+        });
+        frame(cx);
+        let (list, handle) = view.read_with(cx, |view, cx| {
+            let state = view.entry_view_state.read(cx);
+            (
+                view.list_state.clone(),
+                state
+                    .entry(20)
+                    .and_then(|entry| entry.output_scroll())
+                    .cloned()
+                    .expect("read scroll handle"),
+            )
+        });
+        assert!(cx.debug_bounds("focus-code-20-false").is_some());
+        let viewport = cx
+            .debug_bounds("tool-body-scroll-20")
+            .expect("read viewport");
+        assert!(list.viewport_bounds().contains(&viewport.center()));
+        assert!(handle.max_offset().x > px(1000.) && handle.max_offset().y > px(4096.));
+        let before = list.logical_scroll_top();
+        assert!(before.item_ix > 0 && before.item_ix < 40);
+        let scroll = |cx: &mut VisualTestContext, delta| {
+            cx.simulate_event(gpui::ScrollEvent {
+                position: viewport.center(),
+                delta,
+                ..Default::default()
+            });
+            frame(cx);
+            assert_eq!(list.logical_scroll_top(), before);
+        };
+        scroll(cx, gpui::ScrollDelta::Lines(point(0., -4.)));
+        assert!(handle.offset().y < px(0.));
+        scroll(cx, gpui::ScrollDelta::Pixels(point(px(-100.), px(0.))));
+        assert!(handle.offset().x < px(0.));
+        for direction in [-1., -1., 1., 1.] {
+            scroll(
+                cx,
+                gpui::ScrollDelta::Pixels(point(px(0.), px(direction * 200000.))),
+            );
+            if direction < 0. {
+                assert_eq!(-handle.offset().y, handle.max_offset().y);
+            } else {
+                assert_eq!(handle.offset().y, px(0.));
+            }
+        }
+        let thumb = point(viewport.right() - px(7.), viewport.top() + px(9.));
+        let destination = point(thumb.x, viewport.center().y);
+        cx.simulate_mouse_move(thumb, None, gpui::Modifiers::default());
+        cx.simulate_mouse_down(thumb, gpui::MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_mouse_move(
+            destination,
+            gpui::MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        cx.simulate_mouse_up(
+            destination,
+            gpui::MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        frame(cx);
+        assert!(handle.offset().y < px(-500.));
+        assert_eq!(list.logical_scroll_top(), before);
+        assert!(cx.update(|window, cx| focus.contains_focused(window, cx)));
+        assert_eq!(
+            draft.read_with(cx, |draft, cx| draft.text(cx)),
+            "Keep this draft"
+        );
+        let outside = point(viewport.center().x, viewport.top() - px(12.));
+        cx.simulate_event(gpui::ScrollEvent {
+            position: outside,
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-60.))),
+            ..Default::default()
+        });
+        frame(cx);
+        assert_ne!(list.logical_scroll_top(), before);
+        view.update(cx, |view, cx| view.scroll_to_end(cx));
+        frame(cx);
+        view.update_in(cx, |view, window, cx| {
+            view.add_to_queue(
+                vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
+                    "Queued message".to_owned(),
+                ))],
+                Vec::new(),
+                window,
+                cx,
+            );
+            cx.notify();
+        });
+        frame(cx);
+        let last = cx.debug_bounds("completed-tool-40").expect("last card");
+        assert!(last.bottom() < cx.debug_bounds("agent-activity-bar").expect("queue").top());
+        assert!(last.bottom() + px(4.) <= list.viewport_bounds().bottom());
+        assert!(last.bottom() < cx.debug_bounds("focus-composer").expect("composer").top());
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    async fn focus_changes_render_visible_files_and_preserve_review_actions(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        cx.update(workspace::video_skin::use_test_preferences);
+        let (conversation, cx) =
+            setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        cx.simulate_resize(size(px(1080.), px(780.)));
+        add_to_workspace_with_size(conversation.clone(), true, cx);
+        let project = conversation.read_with(cx, |view, _| view.project.clone());
+        let fs = project.read_with(cx, |project, _| project.fs().as_fake());
+        let files = (0..24)
+            .map(|index| (format!("file-{index:02}.txt"), json!("before")))
+            .collect();
+        fs.insert_tree(util::path!("/demo"), serde_json::Value::Object(files))
+            .await;
+        let (worktree, _) = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree(util::path!("/demo"), true, cx)
+            })
+            .await
+            .expect("open fixture");
+        worktree
+            .read_with(cx, |worktree, _| {
+                worktree.as_local().expect("local fixture").scan_complete()
+            })
+            .await;
+        let view = active_thread(&conversation, cx);
+        let thread = view.read_with(cx, |view, _| view.thread.clone());
+        let log = thread.update(cx, |thread, cx| {
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new(
+                        "Review these changes.".into(),
+                    )),
+                    cx,
+                )
+                .expect("assistant message");
+            thread.action_log().clone()
+        });
+        let mut buffers = Vec::new();
+        for index in 0..24 {
+            let buffer = project
+                .update(cx, |project, cx| {
+                    let path = project
+                        .find_project_path(format!("file-{index:02}.txt"), cx)
+                        .expect("fixture path");
+                    project.open_buffer(path, cx)
+                })
+                .await
+                .expect("fixture buffer");
+            // Mark the edit before buffer listeners can classify it as a user change.
+            cx.update(|_, cx| {
+                log.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+                buffer.update(cx, |buffer, cx| buffer.set_text("after", cx));
+                log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+            });
+            buffers.push(buffer);
+        }
+        let frame = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_millis(400));
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.run_until_parked();
+        };
+        view.update(cx, |view, cx| {
+            view.edits_expanded = true;
+            cx.notify();
+        });
+        frame(cx);
+        assert_eq!(
+            log.read_with(cx, |log, cx| log.changed_buffers(cx).count()),
+            24
+        );
+        let first = cx.debug_bounds("focus-changed-file-0").expect("first file");
+        assert!(cx.debug_bounds("focus-changed-file-23").is_none());
+        cx.simulate_event(gpui::ScrollEvent {
+            position: first.center(),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-2000.))),
+            ..Default::default()
+        });
+        frame(cx);
+        assert!(cx.debug_bounds("focus-changed-file-23").is_some());
+        cx.simulate_resize(size(px(520.), px(740.)));
+        frame(cx);
+        let summary = cx.debug_bounds("focus-changes-summary").expect("summary");
+        cx.simulate_click(summary.center(), gpui::Modifiers::default());
+        frame(cx);
+        assert!(!view.read_with(cx, |view, _| view.edits_expanded));
+        view.update_in(cx, |view, window, cx| {
+            view.reject_all(&RejectAll, window, cx)
+        });
+        frame(cx);
+        for buffer in &buffers {
+            assert_eq!(buffer.read_with(cx, |buffer, _| buffer.text()), "before");
+        }
+        let buffer = buffers.first().expect("fixture");
+        cx.update(|_, cx| {
+            log.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| buffer.set_text("accepted", cx));
+            log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+        frame(cx);
+        assert_eq!(
+            log.read_with(cx, |log, cx| log.changed_buffers(cx).count()),
+            1
+        );
+        view.update_in(cx, |view, window, cx| view.keep_all(&KeepAll, window, cx));
+        frame(cx);
+        assert_eq!(buffer.read_with(cx, |buffer, _| buffer.text()), "accepted");
+        assert_eq!(
+            log.read_with(cx, |log, cx| log.changed_buffers(cx).count()),
+            0
+        );
     }
 
     #[cfg(debug_assertions)]
@@ -14499,21 +15009,32 @@ pub(crate) mod tests {
         assert!(cx.debug_bounds("tool-call-output-0-0").is_some());
         assert!(cx.debug_bounds("focus-tool-title-0").is_some());
         let list = view.read_with(cx, |view, _| view.list_state.clone());
-        assert!(
-            !list.is_following_tail(),
-            "expanded {full:?}, viewport {:?}, position {:?}",
-            list.viewport_bounds(),
-            list.logical_scroll_top()
-        );
+        assert!(full.size.height < list.viewport_bounds().size.height);
         assert_eq!(
             cx.debug_bounds("focus-composer"),
             Some(composer),
             "opening tool"
         );
         let before = list.logical_scroll_top();
+        let viewport = cx
+            .debug_bounds("tool-body-scroll-0")
+            .expect("bounded directory");
+        let content_top = |cx: &mut VisualTestContext| {
+            cx.debug_bounds("tool-call-output-0-0")
+                .expect("file list")
+                .top()
+        };
+        let original_top = content_top(cx);
+        assert!(
+            viewport.size.height
+                < cx.debug_bounds("tool-call-output-0-0")
+                    .expect("file list")
+                    .size
+                    .height
+        );
         let wheel = |cx: &mut VisualTestContext, lines| {
             cx.simulate_event(gpui::ScrollEvent {
-                position: list.viewport_bounds().center(),
+                position: viewport.center(),
                 delta: gpui::ScrollDelta::Lines(point(0., lines)),
                 ..Default::default()
             });
@@ -14521,7 +15042,8 @@ pub(crate) mod tests {
         };
         wheel(cx, -3.);
         let reading = list.logical_scroll_top();
-        assert_ne!(reading, before);
+        assert_eq!(reading, before);
+        assert!(content_top(cx) < original_top);
         conversation.update(cx, |conversation, cx| {
             conversation.pending_session_transition = true;
             cx.notify();
@@ -14536,6 +15058,7 @@ pub(crate) mod tests {
         assert_eq!(list.logical_scroll_top(), reading);
         wheel(cx, 3.);
         assert_eq!(list.logical_scroll_top(), before);
+        assert_eq!(content_top(cx), original_top);
         assert_eq!(editor.read_with(cx, |editor, cx| editor.text(cx)), "Draft");
         view.read_with(cx, |view, cx| {
             let state = view.entry_view_state.read(cx);
@@ -18160,17 +18683,18 @@ pub(crate) mod tests {
     ) {
         init_test(cx);
         for (exit_status, failure_selector) in [
+            (acp_v1::TerminalExitStatus::new().exit_code(0), None),
             (
                 acp_v1::TerminalExitStatus::new().exit_code(7),
-                "terminal-tool-failed-Some(7)",
+                Some("terminal-tool-failed-Some(7)"),
             ),
             (
                 acp_v1::TerminalExitStatus::new().signal("SIGTERM"),
-                "terminal-tool-failed-None",
+                Some("terminal-tool-failed-None"),
             ),
             (
                 acp_v1::TerminalExitStatus::new().exit_code(u32::MAX),
-                "terminal-tool-failed-Some(4294967295)",
+                Some("terminal-tool-failed-Some(4294967295)"),
             ),
         ] {
             let (conversation_view, cx) =
@@ -18286,7 +18810,10 @@ pub(crate) mod tests {
             });
             cx.run_until_parked();
             assert!(entry_state.read_with(cx, |state, _| state.is_tool_call_expanded(&tool_id)));
-            assert!(cx.debug_bounds(failure_selector).is_none());
+            if let Some(selector) = failure_selector {
+                assert!(cx.debug_bounds(selector).is_none());
+            }
+            assert!(cx.debug_bounds("completed-tool-0").is_none());
             thread.update(cx, |thread, cx| {
                 thread.on_terminal_provider_event(
                     acp_thread::TerminalProviderEvent::Exit {
@@ -18297,11 +18824,18 @@ pub(crate) mod tests {
                 );
             });
             cx.run_until_parked();
-            assert!(entry_state.read_with(cx, |state, _| state.is_tool_call_expanded(&tool_id)));
-            assert!(
-                cx.debug_bounds(failure_selector).is_some(),
-                "expected rendered header metadata: {failure_selector}",
-            );
+            let expanded =
+                entry_state.read_with(cx, |state, _| state.is_tool_call_expanded(&tool_id));
+            if let Some(selector) = failure_selector {
+                assert!(expanded);
+                assert!(
+                    cx.debug_bounds(selector).is_some(),
+                    "expected rendered header metadata: {selector}"
+                );
+            } else {
+                assert!(!expanded);
+                assert!(cx.debug_bounds("completed-tool-0").is_some());
+            }
             assert!(cx.debug_bounds("ICON-Stop").is_none());
         }
     }

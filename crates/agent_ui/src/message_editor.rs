@@ -190,6 +190,8 @@ pub enum MessageEditorEvent {
 
 impl EventEmitter<MessageEditorEvent> for MessageEditor {}
 
+pub(crate) const IMAGE_MODEL_WARNING: &str = "This model cannot read images. Your draft is saved. Choose a model with image support to send it.";
+
 /// Each command type defines how its entries are invoked, and only `command` entries are
 /// invoked as `/name`. ACP forbids showing any other type as a slash command, including
 /// types Zed doesn't know. `AcpThread` keeps the complete list.
@@ -822,7 +824,7 @@ impl MessageEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let supports_images = self.session_capabilities.read().supports_images();
+        let supports_images = self.can_attach_images();
 
         self.mention_set
             .update(cx, |mention_set, cx| {
@@ -954,6 +956,23 @@ impl MessageEditor {
         full_mention_content: bool,
         cx: &mut Context<Self>,
     ) -> Task<Result<(Vec<acp_v2::ContentBlock>, Vec<Entity<Buffer>>)>> {
+        self.validated_contents(full_mention_content, true, cx)
+    }
+
+    pub(crate) fn queued_contents(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(Vec<acp_v2::ContentBlock>, Vec<Entity<Buffer>>)>> {
+        // An edit to a queued prompt must survive a temporary switch to a text-only model.
+        self.validated_contents(false, false, cx)
+    }
+
+    fn validated_contents(
+        &self,
+        full_mention_content: bool,
+        sending: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(Vec<acp_v2::ContentBlock>, Vec<Entity<Buffer>>)>> {
         let text = self.editor.read(cx).text(cx);
         let (available_commands, available_skills) = {
             let session_capabilities = self.session_capabilities.read();
@@ -965,14 +984,26 @@ impl MessageEditor {
         let agent_id = self.agent_id.clone();
         let build_task = self.build_content_blocks(full_mention_content, cx);
 
-        cx.spawn(async move |_, _cx| {
+        cx.spawn(async move |this, cx| {
             Self::validate_slash_commands(
                 &text,
                 &available_commands,
                 &available_skills,
                 &agent_id,
             )?;
-            build_task.await
+            let (blocks, buffers) = build_task.await?;
+            let supports_images = this.read_with(cx, |editor, _| {
+                editor.session_capabilities.read().supports_images()
+            })?;
+            if sending
+                && !supports_images
+                && blocks
+                    .iter()
+                    .any(|block| matches!(block, acp_v2::ContentBlock::Image(_)))
+            {
+                anyhow::bail!(IMAGE_MODEL_WARNING);
+            }
+            Ok((blocks, buffers))
         })
     }
 
@@ -1364,7 +1395,7 @@ impl MessageEditor {
                 }
 
                 if !all_mentions.is_empty() {
-                    let supports_images = self.session_capabilities.read().supports_images();
+                    let supports_images = self.can_attach_images();
                     let http_client = workspace.read(cx).client().http_client();
 
                     for (anchor, content_len, mention_uri) in all_mentions {
@@ -1478,7 +1509,7 @@ impl MessageEditor {
         };
         let project = workspace.read(cx).project().clone();
         let project_is_local = project.read(cx).is_local();
-        let supports_images = self.session_capabilities.read().supports_images();
+        let supports_images = self.can_attach_images();
         if !project_is_local && !supports_images {
             return false;
         }
@@ -1525,7 +1556,7 @@ impl MessageEditor {
             return;
         };
         let project = workspace.read(cx).project().clone();
-        let supports_images = self.session_capabilities.read().supports_images();
+        let supports_images = self.can_attach_images();
         let mut tasks = Vec::new();
         for path in paths {
             if let Some(task) = insert_mention_for_project_path(
@@ -1744,8 +1775,12 @@ impl MessageEditor {
         }
     }
 
+    fn can_attach_images(&self) -> bool {
+        self.agent_id == *agent::ZED_AGENT_ID || self.session_capabilities.read().supports_images()
+    }
+
     pub fn add_images_from_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.session_capabilities.read().supports_images() {
+        if !self.can_attach_images() {
             return;
         }
 
@@ -2425,7 +2460,7 @@ fn find_matching_bracket(text: &str, open: char, close: char) -> Option<usize> {
 mod tests {
     use std::{ops::Range, path::Path, path::PathBuf, rc::Rc, sync::Arc};
 
-    use super::PromptLocalCommand;
+    use super::{IMAGE_MODEL_WARNING, PromptLocalCommand};
     use acp_thread::{AgentDescriptionFormat, MentionUri};
     use agent::{ThreadStore, outline};
     use agent_client_protocol::v2::schema as acp_v2;
@@ -5667,6 +5702,43 @@ mod tests {
                 } if content == "content"
             )
         }));
+    }
+
+    #[gpui::test]
+    async fn vnc_image_draft_survives_model_change(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (editor, _, mut cx) = setup_paste_test_message_editor(json!({}), cx).await;
+        let (_, image) = paste_test_image();
+        cx.write_to_clipboard(ClipboardItem {
+            entries: vec![ClipboardEntry::Image(image)],
+        });
+        editor.update_in(&mut cx, |editor, window, cx| {
+            editor.agent_id = agent::ZED_AGENT_ID.clone();
+            editor
+                .session_capabilities
+                .write()
+                .set_prompt_capabilities(acp_v2::PromptCapabilities::new());
+            editor.paste(&Paste, window, cx);
+        });
+        cx.run_until_parked();
+        let draft = editor.read_with(&cx, |editor, cx| editor.text(cx));
+        assert!(!draft.is_empty());
+        let blocked = editor
+            .update(&mut cx, |editor, cx| editor.contents(false, cx))
+            .await;
+        assert!(matches!(blocked, Err(error) if error.to_string() == IMAGE_MODEL_WARNING));
+        let resumed = editor
+            .update(&mut cx, |editor, cx| {
+                assert_eq!(editor.text(cx), draft);
+                editor.session_capabilities.write().set_prompt_capabilities(
+                    acp_v2::PromptCapabilities::new().image(acp_v2::PromptImageCapabilities::new()),
+                );
+                editor.contents(false, cx)
+            })
+            .await;
+        assert!(
+            matches!(resumed, Ok((blocks, _)) if blocks.iter().any(|block| matches!(block, acp_v2::ContentBlock::Image(_))))
+        );
     }
 
     #[gpui::test]

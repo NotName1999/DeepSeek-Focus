@@ -20,12 +20,13 @@ use language::language_settings::{AllLanguageSettings, SoftWrap};
 use language::{Bias, Point};
 pub use scroll_amount::ScrollAmount;
 use settings::Settings;
-use std::{cmp::Ordering, time::Duration};
+use std::{cell::Cell, cmp::Ordering, rc::Rc, time::Duration};
 use ui::scrollbars::ScrollbarAutoHide;
 use util::ResultExt;
 use workspace::{ItemId, WorkspaceId};
 
 const SCROLLBAR_SHOW_INTERVAL: Duration = Duration::from_secs(1);
+const SCROLL_SAVE_INTERVAL: Duration = Duration::from_millis(100);
 
 pub struct WasScrolled(pub(crate) bool);
 
@@ -136,6 +137,18 @@ impl ActiveScrollbarState {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ScrollSave {
+    workspace_id: WorkspaceId,
+    top_row: u32,
+    offset: gpui::Point<ScrollOffset>,
+}
+
+struct ScrollbarHide {
+    deadline: Rc<Cell<gpui::Instant>>,
+    task: Task<()>,
+}
+
 pub struct ScrollManager {
     pub(crate) wheel: ui::wheel::WheelMotion,
     pub(crate) vertical_scroll_margin: ScrollOffset,
@@ -158,13 +171,13 @@ pub struct ScrollManager {
         AutoscrollStrategy,
     )>,
     show_scrollbars: bool,
-    hide_scrollbar_task: Option<Task<()>>,
+    hide_scrollbar: Option<ScrollbarHide>,
     active_scrollbar: Option<ActiveScrollbarState>,
     visible_line_count: Option<f64>,
     visible_column_count: Option<f64>,
     forbid_vertical_scroll: bool,
     minimap_thumb_state: Option<ScrollbarThumbState>,
-    _save_scroll_position_task: Task<()>,
+    scroll_save: std::rc::Weak<Cell<Option<ScrollSave>>>,
 }
 
 impl ScrollManager {
@@ -181,14 +194,14 @@ impl ScrollManager {
             ongoing: OngoingScroll::default(),
             autoscroll_request: None,
             show_scrollbars: true,
-            hide_scrollbar_task: None,
+            hide_scrollbar: None,
             active_scrollbar: None,
             last_autoscroll: None,
             visible_line_count: None,
             visible_column_count: None,
             forbid_vertical_scroll: false,
             minimap_thumb_state: None,
-            _save_scroll_position_task: Task::ready(()),
+            scroll_save: std::rc::Weak::new(),
         }
     }
 
@@ -400,29 +413,49 @@ impl ScrollManager {
         cx.emit(EditorEvent::ScrollPositionChanged { local, autoscroll });
         self.show_scrollbars(window, cx);
         if let Some(workspace_id) = workspace_id {
-            let item_id = cx.entity().entity_id().as_u64() as ItemId;
-            let executor = cx.background_executor().clone();
-
-            let db = EditorDb::global(cx);
-            self._save_scroll_position_task = cx.background_executor().spawn(async move {
-                executor.timer(Duration::from_millis(10)).await;
-                log::debug!(
-                    "Saving scroll position for item {item_id:?} in workspace {workspace_id:?}"
-                );
-                db.save_scroll_position(
-                    item_id,
+            self.schedule_scroll_save(
+                ScrollSave {
                     workspace_id,
                     top_row,
-                    anchor.offset.x,
-                    anchor.offset.y,
-                )
-                .await
-                .log_err();
-            });
+                    offset: anchor.offset,
+                },
+                cx,
+            );
         }
         cx.notify();
 
         WasScrolled(true)
+    }
+
+    fn schedule_scroll_save(&mut self, position: ScrollSave, cx: &mut Context<Editor>) {
+        if let Some(pending) = self.scroll_save.upgrade() {
+            pending.set(Some(position));
+            return;
+        }
+        let item_id = cx.entity_id().as_u64() as ItemId;
+        let database = EditorDb::global(cx);
+        // The writer owns the last position so closing the editor during the timer won't lose it.
+        let pending = Rc::new(Cell::new(Some(position)));
+        self.scroll_save = Rc::downgrade(&pending);
+        cx.spawn(async move |_, cx| {
+            // Serialize writes so a slow save cannot overwrite a newer scroll position.
+            while pending.get().is_some() {
+                cx.background_executor().timer(SCROLL_SAVE_INTERVAL).await;
+                if let Some(position) = pending.take() {
+                    database
+                        .save_scroll_position(
+                            item_id,
+                            position.workspace_id,
+                            position.top_row,
+                            position.offset.x,
+                            position.offset.y,
+                        )
+                        .await
+                        .log_err();
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn show_scrollbars(&mut self, window: &mut Window, cx: &mut Context<Editor>) {
@@ -431,21 +464,40 @@ impl ScrollManager {
             cx.notify();
         }
 
-        if cx.default_global::<ScrollbarAutoHide>().should_hide() {
-            self.hide_scrollbar_task = Some(cx.spawn_in(window, async move |editor, cx| {
-                cx.background_executor()
-                    .timer(SCROLLBAR_SHOW_INTERVAL)
-                    .await;
+        if !cx
+            .try_global::<ScrollbarAutoHide>()
+            .is_some_and(ScrollbarAutoHide::should_hide)
+        {
+            self.hide_scrollbar = None;
+            return;
+        }
+        let deadline = cx.background_executor().now() + SCROLLBAR_SHOW_INTERVAL;
+        if let Some(hide) = &self.hide_scrollbar
+            && !hide.task.is_ready()
+        {
+            hide.deadline.set(deadline);
+            return;
+        }
+        let deadline = Rc::new(Cell::new(deadline));
+        let task = cx.spawn_in(window, {
+            let deadline = deadline.clone();
+            async move |editor, cx| {
+                loop {
+                    let now = cx.background_executor().now();
+                    if now >= deadline.get() {
+                        break;
+                    }
+                    cx.background_executor().timer(deadline.get() - now).await;
+                }
                 editor
                     .update(cx, |editor, cx| {
                         editor.scroll_manager.show_scrollbars = false;
                         cx.notify();
                     })
                     .log_err();
-            }));
-        } else {
-            self.hide_scrollbar_task = None;
-        }
+            }
+        });
+        self.hide_scrollbar = Some(ScrollbarHide { deadline, task });
     }
 
     pub fn scrollbars_visible(&self) -> bool {
@@ -654,12 +706,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> WasScrolled {
-        let mut position = scroll_position;
-        if self.scroll_manager.forbid_vertical_scroll {
-            let current_position = self.scroll_position(cx);
-            position.y = current_position.y;
-        }
-        self.set_scroll_position_internal(position, true, false, window, cx)
+        self.set_scroll_position_internal(scroll_position, true, false, window, cx)
     }
 
     /// Scrolls so that `row` is at the top of the editor view.
@@ -748,14 +795,24 @@ impl Editor {
         if !self.scroll_manager.wheel.active() {
             return;
         }
-        let mut position = self.scroll_position(cx);
+        let display_map = self.display_map.update(cx, |map, cx| map.snapshot(cx));
+        let mut position = self.scroll_manager.scroll_position(&display_map, cx);
         if let Some(next) = self.scroll_manager.wheel.advance(
             position.y,
             cx.background_executor().now(),
             cx.reduce_motion(),
         ) {
-            position.y = next;
-            self.scroll(position, window, cx);
+            if next != position.y {
+                position.y = next;
+                self.set_scroll_position_taking_display_map(
+                    position,
+                    true,
+                    false,
+                    display_map,
+                    window,
+                    cx,
+                );
+            }
             if self.scroll_manager.wheel.active() {
                 cx.on_next_frame(window, Self::advance_wheel);
             }
@@ -998,5 +1055,81 @@ impl Editor {
             };
             self.set_scroll_anchor(scroll_anchor, window, cx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        editor_tests::init_test, persistence::SerializedEditor,
+        test::editor_test_context::EditorTestContext,
+    };
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    async fn focus_scroll_bursts_keep_the_last_position_and_extend_auto_hide(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx, |_| {});
+        let workspace_id = cx
+            .update(|cx| workspace::WorkspaceDb::global(cx))
+            .next_id()
+            .await
+            .expect("create workspace");
+        let database = cx.update(|cx| EditorDb::global(cx));
+        let mut cx = EditorTestContext::new(cx).await;
+        let item_id = cx.editor.entity_id().as_u64() as ItemId;
+        database
+            .save_serialized_editor(
+                item_id,
+                workspace_id,
+                SerializedEditor {
+                    abs_path: Some("scroll.txt".into()),
+                    contents: None,
+                    language: None,
+                    mtime: None,
+                },
+            )
+            .await
+            .expect("save editor");
+        cx.set_global(ScrollbarAutoHide(true));
+        let schedule = |top_row, cx: &mut EditorTestContext| {
+            cx.update_editor(|editor, window, cx| {
+                editor.scroll_manager.show_scrollbars(window, cx);
+                editor.scroll_manager.schedule_scroll_save(
+                    ScrollSave {
+                        workspace_id,
+                        top_row,
+                        offset: point(2.0, 0.5),
+                    },
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+        };
+        let advance = |duration, cx: &mut EditorTestContext| {
+            cx.executor().advance_clock(duration);
+            cx.run_until_parked();
+        };
+        let saved = || {
+            database
+                .get_scroll_position(item_id, workspace_id)
+                .expect("read scroll position")
+        };
+        let original = saved();
+        schedule(5, &mut cx);
+        advance(SCROLL_SAVE_INTERVAL / 2, &mut cx);
+        schedule(23, &mut cx);
+        assert_eq!(saved(), original);
+        advance(SCROLL_SAVE_INTERVAL / 2, &mut cx);
+        assert_eq!(saved(), Some((23, 2.0, 0.5)));
+        advance(SCROLLBAR_SHOW_INTERVAL / 2, &mut cx);
+        schedule(42, &mut cx);
+        advance(SCROLLBAR_SHOW_INTERVAL / 2, &mut cx);
+        assert!(cx.update_editor(|editor, _, _| editor.scroll_manager.scrollbars_visible()));
+        assert_eq!(saved(), Some((42, 2.0, 0.5)));
+        advance(SCROLLBAR_SHOW_INTERVAL / 2, &mut cx);
+        assert!(!cx.update_editor(|editor, _, _| editor.scroll_manager.scrollbars_visible()));
     }
 }

@@ -236,6 +236,73 @@ fn launch_command(app_dir: &Path, launch_arguments: &[OsString]) -> std::process
     command
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the detached helper runs outside GPUI"
+)]
+pub(crate) fn run_focus_setup(
+    app_dir: &Path,
+    staging: &Path,
+    launch: bool,
+    arguments: &[OsString],
+) -> Result<()> {
+    use semver::Version;
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let installed_path = app_dir.join("tools/focus-version.txt");
+    let current = Version::parse(fs::read_to_string(&installed_path)?.trim())?;
+    let next = Version::parse(fs::read_to_string(staging.join("version.txt"))?.trim())?;
+    anyhow::ensure!(
+        next.pre.is_empty() && next.build.is_empty() && next.cmp_precedence(&current).is_gt(),
+        "A stable update newer than {current} is required"
+    );
+    let setup = staging.join("Setup.exe");
+    // Keep the verified bytes read-only until Windows has finished running Setup.
+    let guard = fs::File::options().read(true).share_mode(1).open(&setup)?;
+    let signature = fs::read(staging.join("Setup.exe.sig"))?;
+    auto_update_helper::verify_setup(&setup, &next, &signature)?;
+    log::info!("Installing DeepSeek Focus {next} over {current}");
+    let mut installer = std::process::Command::new(&setup);
+    installer
+        .current_dir(staging)
+        .args([
+            "/SP-",
+            "/VERYSILENT",
+            "/SUPPRESSMSGBOXES",
+            "/NORESTART",
+            "/NOCLOSEAPPLICATIONS",
+        ])
+        .arg(format!("/DIR={}", app_dir.display()))
+        .arg(format!("/LOG={}", staging.join("setup.log").display()));
+    if !app_dir.join("unins000.exe").is_file() {
+        installer.arg("/REGISTER=0");
+    }
+    let status = installer
+        .status()
+        .context("Could not run DeepSeek Focus Setup")?;
+    drop(guard);
+    anyhow::ensure!(
+        status.success(),
+        "Setup failed ({status}). See {}",
+        staging.join("setup.log").display()
+    );
+    anyhow::ensure!(
+        fs::read_to_string(installed_path)?.trim() == next.to_string(),
+        "Setup did not install {next}"
+    );
+    if let Err(error) = fs::remove_file(&setup) {
+        log::warn!("Could not remove the completed download: {error}");
+    }
+    if launch {
+        launch_command(app_dir, arguments)
+            .current_dir(app_dir)
+            .spawn()
+            .context("Failed to reopen DeepSeek Focus")?;
+    }
+    log::info!("Successfully installed DeepSeek Focus {next}");
+    Ok(())
+}
+
 pub(crate) fn perform_update(
     app_dir: &Path,
     launch: bool,

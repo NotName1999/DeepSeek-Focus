@@ -63,6 +63,12 @@ const TOOLS: &[ToolInfo] = &[
         regex_explanation: "Patterns are matched against the directory path being created.",
     },
     ToolInfo {
+        id: "web_search",
+        name: "Web Search",
+        description: "Public search queries sent to Exa",
+        regex_explanation: "Patterns are matched against the search terms.",
+    },
+    ToolInfo {
         id: "fetch",
         name: "Fetch",
         description: "HTTP requests to URLs",
@@ -303,6 +309,7 @@ fn get_tool_render_fn(
         "copy_path" => render_copy_path_tool_config,
         "move_path" => render_move_path_tool_config,
         "create_directory" => render_create_directory_tool_config,
+        "web_search" => render_web_search_tool_config,
         "fetch" => render_fetch_tool_config,
         "skill" => render_skill_tool_config,
         _ => render_terminal_tool_config, // fallback
@@ -1381,6 +1388,7 @@ tool_config_page_fn!(render_copy_path_tool_config, "copy_path");
 tool_config_page_fn!(render_move_path_tool_config, "move_path");
 tool_config_page_fn!(render_create_directory_tool_config, "create_directory");
 tool_config_page_fn!(render_fetch_tool_config, "fetch");
+tool_config_page_fn!(render_web_search_tool_config, "web_search");
 tool_config_page_fn!(render_skill_tool_config, "skill");
 
 #[cfg(test)]

@@ -156,6 +156,21 @@ impl Preferences {
         colors.border = Hsla::from(rgb(if light { 0x425477 } else { 0xb4d6ff })).opacity(0.18);
         colors.border_variant = colors.border.opacity(0.65);
         if !light {
+            let accent = Hsla::from(rgb(0x88c9ff));
+            colors.surface_background = Hsla::from(rgb(0x111d2d)).opacity(panel);
+            colors.elevated_surface_background = Hsla::from(rgb(0x162336)).opacity(panel);
+            colors.element_background = Hsla::from(rgb(0x243348)).opacity(0.78);
+            colors.element_hover = accent.opacity(0.12);
+            colors.element_active = accent.opacity(0.22);
+            colors.element_selected = accent.opacity(0.17);
+            colors.ghost_element_hover = colors.element_hover;
+            colors.ghost_element_active = colors.element_active;
+            colors.ghost_element_selected = colors.element_selected;
+            colors.drop_target_background = accent.opacity(0.13);
+            colors.drop_target_border = accent.opacity(0.5);
+            colors.border_selected = accent.opacity(0.5);
+            colors.text_placeholder = rgb(0x95abc2).into();
+            colors.icon_placeholder = colors.text_placeholder;
             colors.text = rgb(0xe6eef8).into();
             colors.text_muted = rgb(0xb8cade).into();
             colors.text_accent = rgb(0x9fdcff).into();
@@ -501,6 +516,7 @@ impl Layer {
                         .log_err();
                     return;
                 };
+                log::info!("Focus intro: Splash");
                 executor
                     .timer(intro::SPLASH.saturating_sub(executor.now() - start))
                     .await;
@@ -557,6 +573,12 @@ impl Layer {
                                 }
                             }
                             this.present(frame, window, cx);
+                            if first && slot == Slot::Boot {
+                                log::info!(
+                                    "Focus intro: {}",
+                                    if clip == Slot::Boot { "Boot" } else { "Reveal" }
+                                );
+                            }
                         })?;
                     }
                     Ok(())
@@ -630,6 +652,10 @@ impl Layer {
             executor.timer(duration).await;
             this.update_in(cx, |this, window, cx| {
                 this.finished = true;
+                log::info!(
+                    "Focus intro: {}",
+                    if skip { "Skipped" } else { "Workspace" }
+                );
                 this.splash = None;
                 this.task.take();
                 this.sound = None;

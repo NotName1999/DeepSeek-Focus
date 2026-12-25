@@ -159,14 +159,19 @@ pub fn track<T: ScrollableHandle>(
                 cx.background_executor().now(),
                 cx.reduce_motion(),
             ) {
-                let mut point = offset;
-                point.y = -px(next as f32).max(px(0.)).min(handle.max_offset().y);
-                handle.set_offset(point);
+                let next_y = -px(next as f32).max(px(0.)).min(handle.max_offset().y);
+                if next_y != offset.y {
+                    handle.set_offset(gpui::point(offset.x, next_y));
+                }
                 if motion.active() {
                     window.request_animation_frame();
                 }
             }
         });
+    }
+
+    if cx.reduce_motion() {
+        return container;
     }
 
     // GPUI applies the native scroll before the parent's bubble listener. Observe the
@@ -196,13 +201,19 @@ pub fn track<T: ScrollableHandle>(
         })
         .capture_any_mouse_down({
             let motion = motion.clone();
-            move |_, _, cx| motion.update(cx, |motion, _| motion.cancel())
+            move |_, _, cx| {
+                if motion.read(cx).active() {
+                    motion.update(cx, |motion, _| motion.cancel());
+                }
+            }
         })
         .on_scroll(move |event, _, cx| {
             let Some(origin) = before.take() else { return };
             let offset = handle.offset();
             if !enabled(cx) || vertical_lines(event).is_none() || offset.x != origin.x {
-                motion.update(cx, |motion, _| motion.cancel());
+                if motion.read(cx).active() {
+                    motion.update(cx, |motion, _| motion.cancel());
+                }
                 return;
             }
             if origin.y == offset.y {

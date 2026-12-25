@@ -9,6 +9,11 @@ use semver::Version;
 
 const ZED_DOCS_URL: &str = "https://zed.dev/docs";
 
+/// Allows providers to request a desktop update check without depending on the workspace.
+pub struct RequestUpdateCheck(pub fn(&mut App));
+
+impl Global for RequestUpdateCheck {}
+
 /// stable | dev | nightly | preview
 pub static RELEASE_CHANNEL_NAME: LazyLock<String> = LazyLock::new(|| {
     if cfg!(debug_assertions) {

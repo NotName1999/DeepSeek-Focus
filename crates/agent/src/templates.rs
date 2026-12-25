@@ -36,8 +36,35 @@ pub trait Template: Sized {
     }
 }
 
+/// Render the built-in behavior with all conditional tool guidance visible.
+/// Runtime sections are supplied separately on each request.
+pub fn default_system_rules() -> &'static str {
+    static RULES: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        include_str!("templates/system_prompt.hbs")
+            .lines()
+            .skip_while(|line| !line.starts_with("You are DeepSeek Focus"))
+            .take_while(|line| *line != "{{else}}")
+            .filter(|line| !line.starts_with("{{"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .trim_end()
+            .to_owned()
+    });
+    &RULES
+}
+
+pub fn system_rules_override(text: String) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed == default_system_rules().trim() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
 #[derive(Serialize)]
 pub struct SystemPromptTemplate<'a> {
+    pub system_rules: Option<&'a str>,
     #[serde(flatten)]
     pub project: &'a prompt_store::ProjectContext,
     pub available_tools: Vec<SharedString>,
@@ -99,6 +126,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_system_prompt_settings_match_builtin_behavior() -> Result<()> {
+        let rules = default_system_rules();
+        assert!(rules.starts_with("You are DeepSeek Focus"));
+        assert!(rules.contains("## Final Message"));
+        assert!(!rules.contains("{{"));
+        assert!(!rules.contains("## System Information"));
+        assert_eq!(system_rules_override(format!("{rules}\n")), None);
+        assert_eq!(system_rules_override("  ".into()), None);
+        assert_eq!(
+            system_rules_override("Custom".into()).as_deref(),
+            Some("Custom")
+        );
+        let project = prompt_store::ProjectContext::default();
+        let template = SystemPromptTemplate {
+            project: &project,
+            available_tools: vec!["grep".into(), "find_path".into(), "spawn_agent".into()],
+            model_name: None,
+            date: "2026-01-01".to_string(),
+            system_rules: None,
+            user_agents_md: None,
+            sandboxing: false,
+            is_linux: false,
+            is_windows: false,
+            shell: "bash".to_string(),
+        };
+        let rendered = template.render(&Templates::new())?;
+        assert_eq!(
+            rendered
+                .replace("\r\n", "\n")
+                .split("## System Information")
+                .next()
+                .map(str::trim),
+            Some(rules)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_system_prompt_template() {
         let project = prompt_store::ProjectContext::default();
         let mut template = SystemPromptTemplate {
@@ -106,6 +171,7 @@ mod tests {
             available_tools: vec!["echo".into()],
             model_name: Some("test-model".to_string()),
             date: "2026-01-01".to_string(),
+            system_rules: None,
             user_agents_md: None,
             sandboxing: false,
             is_linux: false,
@@ -121,6 +187,15 @@ mod tests {
         assert!(rendered.contains("Today's Date: 2026-01-01"));
         assert!(rendered.contains("## Fixing Diagnostics"));
         assert!(rendered.contains("test-model"));
+
+        template.system_rules = Some("Literal <rule> {{name}}");
+        let custom = template.render(&templates).expect("render custom rules");
+        assert!(custom.contains("Literal <rule> {{name}}"));
+        assert!(!custom.contains("## Fixing Diagnostics"));
+        assert!(!custom.contains("You are DeepSeek Focus"));
+        assert!(custom.contains("test-model") && custom.contains("echo"));
+        assert!(custom.contains("2026-01-01"));
+        template.system_rules = None;
 
         for (available_tools, expect_grep, expect_find_path) in [
             (vec![], false, false),
@@ -156,6 +231,7 @@ mod tests {
             available_tools: vec!["echo".into()],
             model_name: Some("test-model".to_string()),
             date: "2026-01-01".to_string(),
+            system_rules: None,
             user_agents_md: Some("always be concise".into()),
             sandboxing: false,
             is_linux: false,
@@ -186,6 +262,7 @@ mod tests {
             available_tools: vec!["echo".into()],
             model_name: Some("test-model".to_string()),
             date: "2026-01-01".to_string(),
+            system_rules: None,
             user_agents_md: None,
             sandboxing: false,
             is_linux: false,
@@ -220,6 +297,7 @@ mod tests {
             available_tools: vec!["echo".into(), "terminal".into()],
             model_name: Some("test-model".to_string()),
             date: "2026-01-01".to_string(),
+            system_rules: None,
             user_agents_md: None,
             sandboxing: true,
             is_linux: false,
@@ -266,6 +344,7 @@ mod tests {
             available_tools: vec!["echo".into(), "terminal".into()],
             model_name: Some("test-model".to_string()),
             date: "2026-01-01".to_string(),
+            system_rules: None,
             user_agents_md: None,
             sandboxing: true,
             is_linux: true,
@@ -301,6 +380,7 @@ mod tests {
             available_tools: vec!["echo".into(), "terminal".into()],
             model_name: Some("test-model".to_string()),
             date: "2026-01-01".to_string(),
+            system_rules: None,
             user_agents_md: None,
             sandboxing: true,
             is_linux: false,
@@ -331,6 +411,7 @@ mod tests {
             available_tools: vec!["echo".into(), "terminal".into()],
             model_name: Some("test-model".to_string()),
             date: "2026-01-01".to_string(),
+            system_rules: None,
             user_agents_md: None,
             sandboxing: true,
             is_linux: false,
@@ -354,6 +435,7 @@ mod tests {
             available_tools: vec!["echo".into()],
             model_name: Some("test-model".to_string()),
             date: "2026-01-01".to_string(),
+            system_rules: None,
             user_agents_md: None,
             sandboxing: true,
             is_linux: false,
@@ -375,6 +457,7 @@ mod tests {
             available_tools: vec!["echo".into()],
             model_name: Some("test-model".to_string()),
             date: "2026-01-01".to_string(),
+            system_rules: None,
             user_agents_md: None,
             sandboxing: false,
             is_linux: false,
@@ -394,6 +477,7 @@ mod tests {
             available_tools: vec!["echo".into()],
             model_name: Some("test-model".to_string()),
             date: "2026-01-01".to_string(),
+            system_rules: None,
             user_agents_md: None,
             sandboxing: false,
             is_linux: false,

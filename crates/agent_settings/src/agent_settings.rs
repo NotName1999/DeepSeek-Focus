@@ -214,6 +214,7 @@ fn parse_auto_compact_threshold(raw: &str) -> anyhow::Result<AutoCompactThreshol
 
 #[derive(Clone, Debug, RegisterSetting)]
 pub struct AgentSettings {
+    pub system_rules: Option<String>,
     pub enabled: bool,
     pub button: bool,
     pub dock: DockPosition,
@@ -769,6 +770,7 @@ impl Settings for AgentSettings {
         let threads_sidebar = agent.threads_sidebar.unwrap();
         Self {
             enabled: agent.enabled.unwrap(),
+            system_rules: agent.system_rules.filter(|rules| !rules.trim().is_empty()),
             button: agent.button.unwrap(),
             dock: agent.dock.unwrap(),
             max_idle_retained_threads: agent.max_idle_retained_threads.unwrap(),

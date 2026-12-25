@@ -33,6 +33,20 @@ use util::command::new_command;
 use workspace::Workspace;
 pub use zed_actions::auto_update::Check;
 
+#[cfg(windows)]
+mod focus;
+
+fn desktop_updates_enabled() -> bool {
+    #[cfg(windows)]
+    {
+        cfg!(test) || focus::installed()
+    }
+    #[cfg(not(windows))]
+    {
+        cfg!(test) || option_env!("DEEPSEEK_UPDATE_ASSET").is_some()
+    }
+}
+
 const SHOULD_SHOW_UPDATE_NOTIFICATION_KEY: &str = "auto-updater-should-show-updated-notification";
 
 #[derive(Debug)]
@@ -279,13 +293,23 @@ pub fn init(client: Arc<Client>, cx: &mut App) {
 
         // The upstream desktop feed would replace this fork with Zed. SSH servers
         // still use that service independently of desktop updates.
-        let poll_for_updates = option_env!("DEEPSEEK_UPDATE_ASSET").is_some()
+        let poll_for_updates = desktop_updates_enabled()
             && ReleaseChannel::try_global(cx).is_some_and(|channel| channel.poll_for_updates());
 
         if option_env!("ZED_UPDATE_EXPLANATION").is_none()
             && env::var("ZED_UPDATE_EXPLANATION").is_err()
             && poll_for_updates
         {
+            #[cfg(windows)]
+            cx.set_global(release_channel::RequestUpdateCheck(|cx| {
+                if AutoUpdateSetting::get_global(cx).0
+                    && let Some(updater) = AutoUpdater::get(cx)
+                {
+                    updater.update(cx, |updater, cx| {
+                        updater.poll(UpdateCheckType::Automatic, cx)
+                    });
+                }
+            }));
             let mut update_subscription = AutoUpdateSetting::get_global(cx)
                 .0
                 .then(|| updater.start_polling(cx));
@@ -297,6 +321,16 @@ pub fn init(client: Arc<Client>, cx: &mut App) {
                     }
                 } else {
                     update_subscription.take();
+                    if updater.update_check_type == UpdateCheckType::Automatic
+                        && matches!(
+                            updater.status,
+                            AutoUpdateStatus::Checking | AutoUpdateStatus::Downloading { .. }
+                        )
+                    {
+                        updater.pending_poll.take();
+                        updater.status = AutoUpdateStatus::Idle;
+                        cx.notify();
+                    }
                 }
             })
             .detach();
@@ -312,8 +346,7 @@ pub fn check(_: &Check, window: &mut Window, cx: &mut App) {
         .map(ToOwned::to_owned)
         .or_else(|| env::var("ZED_UPDATE_EXPLANATION").ok())
         .or_else(|| {
-            option_env!("DEEPSEEK_UPDATE_ASSET")
-                .is_none()
+            (!desktop_updates_enabled())
                 .then(|| "This build of DeepSeek is updated from source.".to_owned())
         })
     {
@@ -356,6 +389,13 @@ pub fn release_notes_url(cx: &mut App) -> Option<String> {
             let mut current_version = auto_updater.current_version.clone();
             current_version.pre = semver::Prerelease::EMPTY;
             current_version.build = semver::BuildMetadata::EMPTY;
+            #[cfg(windows)]
+            if focus::installed() {
+                return Some(format!(
+                    "{}/tag/v{current_version}",
+                    auto_update_helper::RELEASES
+                ));
+            }
             let release_channel = release_channel.dev_name();
             let path = format!("/releases/{release_channel}/{current_version}");
             auto_updater.client.http_client().build_url(&path)
@@ -524,6 +564,13 @@ impl AutoUpdater {
     }
 
     pub fn poll(&mut self, check_type: UpdateCheckType, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        if self.status.is_updated() {
+            if check_type.is_manual() {
+                cx.defer(|cx| workspace::reload(cx));
+            }
+            return;
+        }
         if check_type.is_manual() {
             self.dismissed_status = None;
         }
@@ -545,7 +592,19 @@ impl AutoUpdater {
                 if let Err(error) = result {
                     let is_missing_dependency =
                         error.downcast_ref::<MissingDependencyError>().is_some();
-                    this.status = match check_type {
+                    this.status = match this.update_check_type {
+                        UpdateCheckType::Automatic
+                            if matches!(
+                                this.status,
+                                AutoUpdateStatus::Downloading { .. }
+                                    | AutoUpdateStatus::Installing { .. }
+                            ) =>
+                        {
+                            log::error!("DeepSeek Focus update failed: {error:#}");
+                            AutoUpdateStatus::Errored {
+                                error: Arc::new(error),
+                            }
+                        }
                         UpdateCheckType::Automatic if is_missing_dependency => {
                             log::warn!("auto-update: {}", error);
                             AutoUpdateStatus::Errored {
@@ -761,11 +820,18 @@ impl AutoUpdater {
             cx.notify();
         });
 
+        #[cfg(windows)]
+        if focus::installed() {
+            return focus::update(this, installed_version, client, cx).await;
+        }
+
         let fetched_release_data = Self::get_release_asset(
             &this,
             release_channel,
             None,
-            option_env!("DEEPSEEK_UPDATE_ASSET").context("No DeepSeek update asset configured")?,
+            option_env!("DEEPSEEK_UPDATE_ASSET")
+                .or_else(|| cfg!(test).then_some("test"))
+                .context("No DeepSeek update asset configured")?,
             OS,
             ARCH,
             cx,
@@ -1094,7 +1160,13 @@ async fn download_release(
 ) -> Result<()> {
     let mut target_file = File::create(&target_path).await?;
 
-    let mut response = client.get(&release.url, Default::default(), true).await?;
+    use http_client::{AsyncBody, HttpRequestExt as _, RedirectPolicy, Request};
+    let request = Request::builder()
+        .uri(release.url.as_str())
+        .follow_redirects(RedirectPolicy::FollowAll)
+        .timeout(Duration::from_secs(1800))
+        .body(AsyncBody::default())?;
+    let mut response = client.send(request).await?;
     anyhow::ensure!(
         response.status().is_success(),
         "failed to download update: {:?}",
@@ -1117,8 +1189,13 @@ async fn download_release(
         if bytes_read == 0 {
             break;
         }
-        target_file.write_all(&buffer[..bytes_read]).await?;
         downloaded_bytes += bytes_read as u64;
+        #[cfg(windows)]
+        anyhow::ensure!(
+            downloaded_bytes <= auto_update_helper::MAX_SETUP_BYTES,
+            "Installer exceeds the download limit"
+        );
+        target_file.write_all(&buffer[..bytes_read]).await?;
 
         if let Some(total_bytes) = total_bytes {
             let fraction = (downloaded_bytes as f32 / total_bytes as f32).clamp(0.0, 1.0);
@@ -1130,6 +1207,10 @@ async fn download_release(
             }
         }
     }
+    anyhow::ensure!(
+        total_bytes.is_none_or(|total| total == downloaded_bytes),
+        "Incomplete update download"
+    );
     target_file.flush().await?;
     if total_bytes.is_some() && last_reported_percent != Some(100) {
         on_progress(Some(1.0));

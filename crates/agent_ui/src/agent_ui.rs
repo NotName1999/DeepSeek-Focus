@@ -1144,6 +1144,7 @@ mod tests {
         });
 
         let agent_settings = AgentSettings {
+            system_rules: None,
             enabled: true,
             button: true,
             dock: DockPosition::Right,

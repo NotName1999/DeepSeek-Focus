@@ -2954,7 +2954,14 @@ impl EditorElement {
                 }
 
                 let number = relative_number.unwrap_or(&non_relative_number);
-                write!(&mut line_number, "{number}").unwrap();
+                write!(&mut line_number, "{number}").ok()?;
+                if gutter.snapshot.compact_diff_preview {
+                    line_number.push_str(match row_info.diff_status.map(|status| status.kind) {
+                        Some(DiffHunkStatusKind::Added) => " +",
+                        Some(DiffHunkStatusKind::Deleted) => " −",
+                        _ => "  ",
+                    });
+                }
 
                 let spec = active_rows.get(&display_row);
                 let color = LineNumberStyle::new(
@@ -9013,6 +9020,8 @@ impl Element for EditorElement {
                         hollow_background: colors.editor_diff_hunk_deleted_hollow_background,
                         hollow_border: colors.editor_diff_hunk_deleted_hollow_border,
                     };
+                    let added_tint = colors.version_control_added.opacity(0.055);
+                    let deleted_tint = colors.version_control_deleted.opacity(0.055);
                     let drag_highlight_color = colors.editor_active_line_background;
                     let drag_border_color = colors.border_focused;
 
@@ -9044,7 +9053,18 @@ impl Element for EditorElement {
                             type_id: None,
                         };
 
-                        let background = if self.diff_hunk_hollow(diff_status, cx) {
+                        let background = if snapshot.compact_diff_preview {
+                            let tint = match diff_status.kind {
+                                DiffHunkStatusKind::Deleted => deleted_tint,
+                                _ => added_tint,
+                            };
+                            LineHighlight {
+                                background: solid_background(tint),
+                                border: None,
+                                include_gutter: false,
+                                type_id: None,
+                            }
+                        } else if self.diff_hunk_hollow(diff_status, cx) {
                             hollow_highlight
                         } else {
                             filled_highlight

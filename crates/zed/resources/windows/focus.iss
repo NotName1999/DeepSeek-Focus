@@ -35,6 +35,7 @@ Source: "{#ReleaseDir}\conpty.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#ReleaseDir}\x64\OpenConsole.exe"; DestDir: "{app}\x64"; Flags: ignoreversion
 Source: "{#ReleaseDir}\arm64\OpenConsole.exe"; DestDir: "{app}\arm64"; Flags: ignoreversion
 Source: "{#ReleaseDir}\tools\auto_update_helper.exe"; DestDir: "{app}\tools"; Flags: ignoreversion
+Source: "{#ReleaseDir}\tools\focus-version.txt"; DestDir: "{app}\tools"; Flags: ignoreversion
 Source: "{#ReleaseDir}\tools\ffmpeg.exe"; DestDir: "{app}\tools"; Flags: ignoreversion
 Source: "{#ReleaseDir}\tools\ffprobe.exe"; DestDir: "{app}\tools"; Flags: ignoreversion
 Source: "{#ReleaseDir}\licenses\GPL.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion

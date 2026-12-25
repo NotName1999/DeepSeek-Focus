@@ -4441,7 +4441,7 @@ mod tests {
                 .context("refresh warning")?;
             assert!(warning);
             assert!(
-                message.contains("earlier account list")
+                message.contains("The saved account list may be out of date.")
                     && message.contains("bedrock:ListFoundationModels")
                     && message.contains("test denial"),
                 "{message}"

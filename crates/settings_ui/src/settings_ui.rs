@@ -1008,6 +1008,9 @@ pub struct SettingsWindow {
     sub_page_stack: Vec<SubPage>,
     opening_link: bool,
     search_bar: Entity<Editor>,
+    system_rules_editor: std::cell::OnceCell<Entity<Editor>>,
+    system_rules_custom: std::cell::Cell<bool>,
+    system_rules_status: Option<SharedString>,
     search_task: Option<Task<()>>,
     /// Cached settings file buffers to avoid repeated disk I/O on each settings change
     project_setting_file_buffers: HashMap<ProjectPath, Entity<Buffer>>,
@@ -1133,6 +1136,7 @@ struct SettingsPage {
 
 #[derive(PartialEq)]
 enum SettingsPageItem {
+    SystemRules,
     SectionHeader(&'static str),
     SettingItem(SettingItem),
     SubPageLink(SubPageLink),
@@ -1143,6 +1147,7 @@ enum SettingsPageItem {
 impl std::fmt::Debug for SettingsPageItem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            SettingsPageItem::SystemRules => write!(f, "SystemRules"),
             SettingsPageItem::SectionHeader(header) => write!(f, "SectionHeader({})", header),
             SettingsPageItem::SettingItem(setting_item) => {
                 write!(f, "SettingItem({})", setting_item.title)
@@ -1247,6 +1252,7 @@ impl SettingsPageItem {
             };
 
         match self {
+            SettingsPageItem::SystemRules => settings_window.render_system_rules(window, cx),
             SettingsPageItem::SectionHeader(header) => {
                 SettingsSectionHeader::new(SharedString::new_static(header)).into_any_element()
             }
@@ -1827,6 +1833,148 @@ impl SettingsUiFile {
 }
 
 impl SettingsWindow {
+    fn render_system_rules(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let editor = self
+            .system_rules_editor
+            .get_or_init(|| {
+                let rules = agent_settings::AgentSettings::get_global(cx)
+                    .system_rules
+                    .as_deref()
+                    .filter(|rules| !rules.trim().is_empty())
+                    .unwrap_or_else(|| agent::default_system_rules())
+                    .to_owned();
+                self.system_rules_custom
+                    .set(rules.trim() != agent::default_system_rules().trim());
+                let editor = cx.new(|cx| {
+                    let mut editor = Editor::multi_line(window, cx);
+                    editor
+                        .set_soft_wrap_mode(language::language_settings::SoftWrap::EditorWidth, cx);
+                    editor.set_placeholder_text(
+                        "Write instructions or restore the built-in rules.",
+                        window,
+                        cx,
+                    );
+                    editor.set_text(rules, window, cx);
+                    editor
+                });
+                cx.subscribe(&editor, |this, editor, event: &EditorEvent, cx| {
+                    if matches!(event, EditorEvent::Edited { .. }) {
+                        let draft = agent::system_rules_override(editor.read(cx).text(cx));
+                        this.system_rules_custom.set(draft.is_some());
+                        if draft.as_deref()
+                            != agent_settings::AgentSettings::get_global(cx)
+                                .system_rules
+                                .as_deref()
+                        {
+                            this.system_rules_status = None;
+                        }
+                        cx.notify();
+                    }
+                })
+                .detach();
+                editor
+            })
+            .clone();
+        let saving = editor.read(cx).read_only(cx);
+        let custom = self.system_rules_custom.get();
+        v_flex()
+            .px_8()
+            .py_4()
+            .gap_3()
+            .child(
+                h_flex().gap_2()
+                    .child(Label::new("DeepSeek Focus").weight(gpui::FontWeight::SEMIBOLD))
+                    .child(div().px_2().py_0p5().rounded_md().bg(cx.theme().colors().element_background)
+                        .child(Label::new(if custom { "Custom" } else { "Default" }).size(LabelSize::Small).color(Color::Accent))),
+            )
+            .child(Label::new("The default shows guidance for all tools. Custom rules replace this behavior on the next request. Available tools, project rules and runtime details stay up to date.").color(Color::Muted))
+            .child(
+                div().w_full()
+                .h((window.viewport_size().height * 0.48).clamp(px(260.), px(580.)))
+                    .p_3()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(cx.theme().colors().border_variant)
+                    .bg(cx.theme().colors().surface_background)
+                    .child(editor.clone()),
+            )
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        Button::new("save-system-rules", "Save Rules")
+                            .style(ButtonStyle::Filled)
+                            .disabled(saving)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let text = editor.read(cx).text(cx);
+                                this.save_system_rules(agent::system_rules_override(text), window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("reset-system-rules", "Restore Defaults")
+                            .disabled(saving)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.save_system_rules(None, window, cx);
+                            })),
+                    )
+                    .when_some(self.system_rules_status.clone(), |row, status| {
+                        row.child(Label::new(status).size(LabelSize::Small).color(Color::Muted))
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn save_system_rules(
+        &mut self,
+        rules: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editor) = self.system_rules_editor.get() else {
+            return;
+        };
+        if editor.read(cx).read_only(cx) {
+            return;
+        }
+        editor.update(cx, |editor, _| editor.set_read_only(true));
+        let restoring = rules.is_none();
+        let saved = SettingsStore::global(cx).update_settings_file_with_completion(
+            <dyn fs::Fs>::global(cx),
+            move |settings, _| {
+                settings.agent.get_or_insert_default().system_rules = rules;
+            },
+        );
+        self.system_rules_status = Some("Saving…".into());
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = saved
+                .await
+                .context("Settings store closed")
+                .and_then(|result| result);
+            this.update_in(cx, |this, window, cx| {
+                if let Some(editor) = this.system_rules_editor.get() {
+                    editor.update(cx, |editor, _| editor.set_read_only(false));
+                }
+                this.system_rules_status = Some(match result {
+                    Ok(()) if restoring => {
+                        this.system_rules_custom.set(false);
+                        if let Some(editor) = this.system_rules_editor.get() {
+                            editor.update(cx, |editor, cx| {
+                                editor.set_text(agent::default_system_rules(), window, cx)
+                            });
+                        }
+                        "Defaults restored".into()
+                    }
+                    Ok(()) => "Saved".into(),
+                    Err(error) => format!("Could not save rules. {error}").into(),
+                });
+                cx.notify();
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
     fn new(
         original_window: Option<WindowHandle<MultiWorkspace>>,
         window: &mut Window,
@@ -2049,6 +2197,9 @@ impl SettingsWindow {
             navbar_entries: vec![],
             navbar_entry: 0,
             navbar_scroll_handle: UniformListScrollHandle::default(),
+            system_rules_editor: Default::default(),
+            system_rules_custom: Default::default(),
+            system_rules_status: None,
             search_bar,
             search_task: None,
             filter_table: vec![],
@@ -2292,6 +2443,11 @@ impl SettingsWindow {
                             any_found_since_last_header = true;
                         }
                     }
+                    SettingsPageItem::SystemRules => {
+                        let visible = USER.contains(current_file);
+                        page_filter[index] = visible;
+                        any_found_since_last_header |= visible;
+                    }
                     SettingsPageItem::ActionLink(ActionLink { files, .. }) => {
                         if !files.contains(current_file) {
                             page_filter[index] = false;
@@ -2531,6 +2687,15 @@ impl SettingsWindow {
                         for alias in sub_page_link.search_aliases {
                             push_candidates(&mut fuzzy_match_candidates, key_index, alias);
                         }
+                    }
+                    SettingsPageItem::SystemRules => {
+                        json_path = Some("agent.system_rules");
+                        let title = "Agent System Rules Custom Prompt";
+                        documents.push(SearchDocument {
+                            id: key_index,
+                            words: split_into_words(&[page.title, header_str, title]),
+                        });
+                        push_candidates(&mut fuzzy_match_candidates, key_index, title);
                     }
                     SettingsPageItem::ActionLink(action_link) => {
                         documents.push(SearchDocument {
@@ -5479,6 +5644,9 @@ pub mod test {
                 current_file: SettingsUiFile::User,
                 project_setting_file_buffers: HashMap::default(),
                 pages: vec![dummy_page],
+                system_rules_editor: Default::default(),
+                system_rules_custom: Default::default(),
+                system_rules_status: None,
                 search_bar,
                 navbar_entry: 0,
                 navbar_entries: Vec::default(),
@@ -5619,6 +5787,9 @@ pub mod test {
             current_file: crate::SettingsUiFile::User,
             project_setting_file_buffers: HashMap::default(),
             pages,
+            system_rules_editor: Default::default(),
+            system_rules_custom: Default::default(),
+            system_rules_status: None,
             search_bar: cx.new(|cx| Editor::single_line(window, cx)),
             navbar_entry: selected_idx.expect("Must have a selected navbar entry"),
             navbar_entries: Vec::default(),
@@ -6183,6 +6354,68 @@ pub mod test {
             settings_window.update_navbar_entry_from_scroll_position(window);
             assert_eq!(settings_window.navbar_entry, 2);
         });
+    }
+
+    #[gpui::test]
+    async fn focus_system_rules_restore_and_reopen(cx: &mut gpui::TestAppContext) {
+        use fs::Fs as _;
+        let fs = fs::FakeFs::new(cx.background_executor.clone());
+        fs.create_dir(paths::settings_file().parent().expect("config directory"))
+            .await
+            .expect("create config");
+        fs.insert_file(paths::settings_file(), b"{}".to_vec()).await;
+        let cx = cx.add_empty_window();
+        cx.update(|_, cx| {
+            register_settings(cx);
+            <dyn fs::Fs>::set_global(fs.clone(), cx);
+        });
+        let open = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                let settings = cx.new(|cx| SettingsWindow::test(window, cx));
+                let editor = settings.update(cx, |settings, cx| {
+                    drop(settings.render_system_rules(window, cx));
+                    settings
+                        .system_rules_editor
+                        .get()
+                        .cloned()
+                        .expect("rules editor")
+                });
+                (settings, editor)
+            })
+        };
+        let (settings, editor) = open(cx);
+        assert_eq!(
+            editor.read_with(cx, |editor, cx| editor.text(cx)),
+            agent::default_system_rules()
+        );
+        assert!(!settings.read_with(cx, |settings, _| settings.system_rules_custom.get()));
+        let custom = "Write clear code.\nKeep project rules dynamic.";
+        settings.update_in(cx, |settings, window, cx| {
+            editor.update(cx, |editor, cx| editor.set_text(custom, window, cx));
+            let draft = editor.read(cx).text(cx);
+            settings.save_system_rules(agent::system_rules_override(draft), window, cx);
+        });
+        cx.run_until_parked();
+        let (settings, editor) = open(cx);
+        assert_eq!(editor.read_with(cx, |editor, cx| editor.text(cx)), custom);
+        assert!(settings.read_with(cx, |settings, _| settings.system_rules_custom.get()));
+        settings.update_in(cx, |settings, window, cx| {
+            settings.save_system_rules(None, window, cx);
+            assert_eq!(editor.read(cx).text(cx), custom);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            editor.read_with(cx, |editor, cx| editor.text(cx)),
+            agent::default_system_rules()
+        );
+        assert!(cx.update(|_, cx| {
+            agent_settings::AgentSettings::get_global(cx)
+                .system_rules
+                .is_none()
+        }));
+        assert!(!settings.read_with(cx, |settings, _| settings.system_rules_custom.get()));
+        let saved = fs.load(paths::settings_file()).await.expect("read config");
+        assert!(!saved.contains("Write clear code") && !saved.contains("You are DeepSeek Focus"));
     }
 
     #[gpui::test]

@@ -503,6 +503,7 @@ dependencies = [
  "language",
  "language_model",
  "language_model_selector",
+ "language_models",
  "log",
  "lru 0.16.4",
  "lsp",
@@ -1402,6 +1403,7 @@ name = "auto_update"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "auto_update_helper",
  "client",
  "clock",
  "ctor",
@@ -1432,7 +1434,11 @@ name = "auto_update_helper"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "hex",
  "log",
+ "ring",
+ "semver",
+ "serde_json",
  "simplelog",
  "tempfile",
  "url",
@@ -23257,7 +23263,7 @@ dependencies = [
 
 [[package]]
 name = "zed"
-version = "1.35.0"
+version = "1.0.0"
 dependencies = [
  "acp_thread",
  "acp_tools",

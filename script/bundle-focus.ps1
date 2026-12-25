@@ -32,11 +32,11 @@ try {
         Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1 -ExpandProperty Name
     if (!$sdk) { throw 'Install a Windows SDK with the x64 libraries and rc.exe.' }
     $cmake = "$studio\Common7\IDE\CommonExtensions\Microsoft\CMake"
-    $iscc = @("$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") |
+    $iscc = @("$buildTools\Inno\ISCC.exe", "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") |
         Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
     if (!$iscc) { $iscc = (Get-Command ISCC.exe).Source }
     $environment = @{
-        PATH = "$tools\bin\Hostx64\x64;$kits\bin\$sdk\x64;$cmake\CMake\bin;$cmake\Ninja;$buildTools;$env:PATH"
+        PATH = "$tools\bin\Hostx64\x64;$kits\bin\$sdk\x64;$cmake\CMake\bin;$cmake\Ninja;$buildTools;$buildTools\ffmpeg\bin;$env:PATH"
         LIB = "$tools\lib\spectre\x64;$compiler\lib\x64;$kits\Lib\$sdk\ucrt\x64;$kits\Lib\$sdk\um\x64"
         INCLUDE = "$compiler\include;$kits\Include\$sdk\ucrt;$kits\Include\$sdk\um;$kits\Include\$sdk\shared;$kits\Include\$sdk\winrt;$kits\Include\$sdk\cppwinrt"
         VCINSTALLDIR = "$studio\VC\"
@@ -78,6 +78,7 @@ try {
     Copy-Item -LiteralPath "$release\cli.exe" -Destination "$release\bin\deepseek.exe" -Force
     Copy-Item -LiteralPath "$resources\zed.sh" -Destination "$release\bin\deepseek" -Force
     Copy-Item -LiteralPath "$release\auto-update-helper.exe" -Destination "$release\tools\auto_update_helper.exe" -Force
+    [IO.File]::WriteAllText("$release\tools\focus-version.txt", $env:RELEASE_VERSION)
     $media = Split-Path -LiteralPath (Get-Command ffmpeg.exe -CommandType Application | Select-Object -First 1).Source
     foreach ($tool in 'ffmpeg.exe','ffprobe.exe') {
         Copy-Item -LiteralPath "$media\$tool" -Destination "$release\tools\$tool" -Force
@@ -105,6 +106,31 @@ try {
     & $iscc "/DVersion=$env:RELEASE_VERSION" "/DReleaseDir=$release" "/DOutputDir=$artifacts" "$resources\focus.iss"
     if ($LASTEXITCODE) { throw "Installer compilation failed with code $LASTEXITCODE" }
     $installer = Join-Path $artifacts 'Setup.exe'
+    $checksum = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+    [IO.File]::WriteAllText("$installer.sha256", "$checksum  Setup.exe`n")
+    $keyName = 'DeepSeek Focus Release Signing v1'
+    if (Test-Path -LiteralPath "$installer.sig") { Remove-Item -LiteralPath "$installer.sig" }
+    if ([Security.Cryptography.CngKey]::Exists($keyName)) {
+        $key = [Security.Cryptography.CngKey]::Open($keyName)
+        $signer = [Security.Cryptography.ECDsaCng]::new($key)
+        try {
+            $point = $signer.ExportParameters($false).Q
+            $publicKey = '04' + [Convert]::ToHexString($point.X) + [Convert]::ToHexString($point.Y)
+            $verifier = Get-Content -LiteralPath "$root\crates\auto_update_helper\src\focus_update.rs" -Raw
+            if (!$verifier.Contains($publicKey)) { throw 'Unexpected update signing key.' }
+            $message = [Text.Encoding]::UTF8.GetBytes("DeepSeek Focus Windows x64`n$env:RELEASE_VERSION`n$checksum`n")
+            $signature = $signer.SignData($message, [Security.Cryptography.HashAlgorithmName]::SHA256)
+            if (!$signer.VerifyData($message, $signature, [Security.Cryptography.HashAlgorithmName]::SHA256)) {
+                throw 'Could not verify the installer signature.'
+            }
+            [IO.File]::WriteAllBytes("$installer.sig", $signature)
+        } finally {
+            $signer.Dispose()
+            $key.Dispose()
+        }
+    } else {
+        Write-Warning 'Local-only build. The release signing key is unavailable. Do not publish this installer for automatic updates.'
+    }
     Get-FileHash -LiteralPath "$release\deepseek.exe",$installer
     if ($Install) { Start-Process -FilePath $installer }
 } finally {

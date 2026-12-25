@@ -55,10 +55,7 @@ use settings::{
     update_settings_file,
 };
 use std::fmt::Write;
-use std::{
-    cell::{Cell, RefCell},
-    ops::ControlFlow,
-};
+use std::{cell::RefCell, ops::ControlFlow};
 use std::{
     collections::BTreeMap,
     marker::PhantomData,
@@ -1390,7 +1387,7 @@ pub struct Thread {
     /// Shared with each tool call's event stream so repeated requests for
     /// already-granted permissions skip the approval prompt.
     sandbox_grants: Rc<RefCell<ThreadSandboxGrants>>,
-    full_access: Rc<Cell<bool>>,
+    full_access: watch::Sender<bool>,
 }
 
 impl Thread {
@@ -1528,7 +1525,7 @@ impl Thread {
             running_subagents: Vec::new(),
             inherits_parent_model_settings: true,
             sandboxed_terminal_temp_dir: None,
-            full_access: Rc::default(),
+            full_access: watch::channel(false).0,
             sandbox_grants: Rc::new(RefCell::new(ThreadSandboxGrants::default())),
         }
     }
@@ -1908,7 +1905,7 @@ impl Thread {
             running_subagents: Vec::new(),
             inherits_parent_model_settings: true,
             sandboxed_terminal_temp_dir: db_thread.sandboxed_terminal_temp_dir,
-            full_access: Rc::default(),
+            full_access: watch::channel(false).0,
             sandbox_grants: Rc::new(RefCell::new(ThreadSandboxGrants::from_db(
                 &db_thread.sandbox_grants,
             ))),
@@ -2358,6 +2355,9 @@ impl Thread {
             self.action_log.clone(),
             language_registry,
         ));
+        self.add_tool(crate::WebSearchTool::new(
+            self.project.read(cx).client().http_client(),
+        ));
         self.add_tool(FetchTool::new(self.project.read(cx).client().http_client()));
         self.add_tool(FindPathTool::new(self.project.clone()));
         self.add_tool(GrepTool::new(self.project.clone()));
@@ -2466,12 +2466,14 @@ impl Thread {
     }
 
     pub fn full_access(&self, cx: &App) -> bool {
-        self.full_access.get() && self.can_enable_full_access(cx)
+        *self.full_access.receiver().borrow() && self.can_enable_full_access(cx)
     }
 
     pub fn set_full_access(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        self.full_access
-            .set(enabled && self.can_enable_full_access(cx));
+        let enabled = enabled && self.can_enable_full_access(cx);
+        if self.full_access.send(enabled).is_err() {
+            log::trace!("No tool is currently watching conversation permissions");
+        }
         cx.notify();
     }
 
@@ -2484,7 +2486,7 @@ impl Thread {
             return;
         }
 
-        self.full_access.set(false);
+        self.set_full_access(false, cx);
         self.profile_id = profile_id.clone();
 
         // Swap to the profile's preferred model when available.
@@ -3466,7 +3468,10 @@ impl Thread {
             this.update(cx, |this, cx| {
                 if &this.prompt_id == prompt_id {
                     this.flush_pending_message(cx);
-                    if this.title.is_none()
+                    if error.is_none()
+                        && !cancelled
+                        && !*cancellation_rx.borrow()
+                        && this.title.is_none()
                         && AgentSettings::get_global(cx).auto_generate_thread_titles
                     {
                         this.generate_title(cx);
@@ -4146,7 +4151,7 @@ impl Thread {
                             (false, output)
                         } else {
                             let output = anyhow::anyhow!(
-                                "Attempted to read an image, but this model doesn't support it.",
+                                "This model cannot read images. Select a model with image support, then retry reading this file.",
                             )
                             .into();
                             (true, output)
@@ -4793,6 +4798,7 @@ impl Thread {
 
         let user_agents_md = UserAgentsMd::global(cx).and_then(|s| s.content().cloned());
         let system_prompt = SystemPromptTemplate {
+            system_rules: AgentSettings::get_global(cx).system_rules.as_deref(),
             project: self.project_context.read(cx),
             available_tools,
             model_name: self.model().map(|m| m.name().0.to_string()),
@@ -6106,6 +6112,36 @@ pub(crate) enum SandboxFallbackDecision {
 }
 
 #[derive(Clone)]
+struct ConversationAccess {
+    enabled: watch::Receiver<bool>,
+    project: WeakEntity<Project>,
+}
+
+impl ConversationAccess {
+    fn active(&self, cx: &App) -> bool {
+        *self.enabled.clone().borrow()
+            && self.project.upgrade().is_some_and(|project| {
+                !TrustedWorktrees::has_restricted_worktrees(&project.read(cx).worktree_store(), cx)
+            })
+    }
+
+    async fn wait(access: Option<Self>, cx: &AsyncApp) {
+        if let Some(mut access) = access {
+            loop {
+                let enabled = *access.enabled.borrow();
+                if enabled && cx.update(|cx| access.active(cx)) {
+                    return;
+                }
+                if access.enabled.changed().await.is_err() {
+                    break;
+                }
+            }
+        }
+        std::future::pending::<()>().await;
+    }
+}
+
+#[derive(Clone)]
 pub struct ToolCallEventStream {
     tool_use_id: LanguageModelToolUseId,
     /// The ACP-facing id for this tool call (see [`scoped_tool_call_id`]).
@@ -6115,7 +6151,7 @@ pub struct ToolCallEventStream {
     fs: Option<Arc<dyn Fs>>,
     cancellation_rx: watch::Receiver<bool>,
     // Tool::run may authorize synchronously while the thread is already borrowed.
-    full_access: Option<(Rc<Cell<bool>>, WeakEntity<Project>)>,
+    full_access: Option<ConversationAccess>,
     /// Shared, thread-scoped sandbox grants (see [`Thread::sandbox_grants`]).
     sandbox_grants: Rc<RefCell<ThreadSandboxGrants>>,
     /// The owning thread, used to trigger a save when a "for this thread"
@@ -6288,10 +6324,17 @@ impl ToolCallEventStream {
             .ok();
     }
 
-    fn apply_thread_permissions(&mut self, thread: &Thread, cx: &App) {
-        self.full_access = thread
-            .full_access(cx)
-            .then(|| (thread.full_access.clone(), thread.project.downgrade()));
+    fn apply_thread_permissions(&mut self, thread: &Thread, _cx: &App) {
+        self.full_access = (!thread.is_subagent()).then(|| ConversationAccess {
+            enabled: thread.full_access.receiver(),
+            project: thread.project.downgrade(),
+        });
+    }
+
+    fn has_full_access(&self, cx: &App) -> bool {
+        self.full_access
+            .as_ref()
+            .is_some_and(|access| access.active(cx))
     }
 
     fn permission_check(
@@ -6301,15 +6344,7 @@ impl ToolCallEventStream {
     ) -> Box<dyn Fn(&App) -> ToolPermissionDecision> {
         let access = self.full_access.clone();
         Box::new(move |cx| {
-            let enabled = access.as_ref().is_some_and(|(enabled, project)| {
-                enabled.get()
-                    && project.upgrade().is_some_and(|project| {
-                        !TrustedWorktrees::has_restricted_worktrees(
-                            &project.read(cx).worktree_store(),
-                            cx,
-                        )
-                    })
-            });
+            let enabled = access.as_ref().is_some_and(|access| access.active(cx));
             decide_thread_permission(
                 &tool_name,
                 &inputs,
@@ -6365,7 +6400,7 @@ impl ToolCallEventStream {
         ]);
 
         let check_settings = self.permission_check(tool_id, vec![String::new()]);
-        self.run_authorization_loop(title, options, None, Some(check_settings), cx)
+        self.run_authorization_loop(title, options, None, check_settings, cx)
     }
 
     /// Gate a tool call on user permission, driven by the agent's
@@ -6396,10 +6431,10 @@ impl ToolCallEventStream {
 
         let check_settings =
             self.permission_check(context.tool_name.clone(), context.input_values.clone());
-        self.run_authorization_loop(title, options, Some(context), Some(check_settings), cx)
+        self.run_authorization_loop(title, options, Some(context), check_settings, cx)
     }
 
-    /// Like [`Self::authorize`], but always prompts the user without
+    /// Outside Full Access, always prompts the user without
     /// consulting settings. Use this for authorizations that must be
     /// confirmed even when the user has configured `always_allow` rules —
     /// for example, symlink-escape confirmations or edits that target
@@ -6412,7 +6447,16 @@ impl ToolCallEventStream {
     ) -> Task<Result<()>> {
         let title = title.into();
         let options = context.build_permission_options();
-        self.run_authorization_loop(title, options, Some(context), None, cx)
+        let check = self.permission_check(context.tool_name.clone(), context.input_values.clone());
+        let access = self.full_access.clone();
+        let check_settings = Box::new(move |cx: &App| {
+            if access.as_ref().is_some_and(|access| access.active(cx)) {
+                check(cx)
+            } else {
+                ToolPermissionDecision::Confirm
+            }
+        });
+        self.run_authorization_loop(title, options, Some(context), check_settings, cx)
     }
 
     /// Gate a sandbox *escalation* (network access, per-path writes, or full
@@ -6429,7 +6473,9 @@ impl ToolCallEventStream {
         reason: String,
         cx: &mut App,
     ) -> Task<Result<()>> {
-        if Self::sandbox_request_covered_by_grants(&request, &self.sandbox_grants, cx) {
+        if self.has_full_access(cx)
+            || Self::sandbox_request_covered_by_grants(&request, &self.sandbox_grants, cx)
+        {
             return Task::ready(Ok(()));
         }
 
@@ -6485,6 +6531,7 @@ impl ToolCallEventStream {
         let tool_call_id = self.tool_call_id.clone();
         let sandbox_grants = self.sandbox_grants.clone();
         let thread = self.thread.clone();
+        let access = self.full_access.clone();
         let auto_allow_outcome = match auto_resolve_permission_outcome(&options, true) {
             Ok(outcome) => outcome,
             Err(error) => return Task::ready(Err(error)),
@@ -6537,6 +6584,11 @@ impl ToolCallEventStream {
                             fs.clone(),
                             cx,
                         );
+                    }
+                    _ = ConversationAccess::wait(access.clone(), cx).fuse() => {
+                        drop(response_rx);
+                        stream.resolve_tool_call_authorization(&tool_call_id, auto_allow_outcome.clone());
+                        return Ok(());
                     }
                     _ = settings_changed.fuse() => {
                         if cx.update(|cx| Self::sandbox_request_covered_by_grants(
@@ -6737,6 +6789,9 @@ impl ToolCallEventStream {
         retries: usize,
         cx: &mut App,
     ) -> Task<Result<SandboxFallbackDecision>> {
+        if self.has_full_access(cx) {
+            return Task::ready(Ok(SandboxFallbackDecision::RunUnsandboxed));
+        }
         let details = acp_thread::SandboxFallbackAuthorizationDetails {
             command,
             reason,
@@ -6790,6 +6845,11 @@ impl ToolCallEventStream {
         let tool_call_id = self.tool_call_id.clone();
         let sandbox_grants = self.sandbox_grants.clone();
         let thread = self.thread.clone();
+        let access = self.full_access.clone();
+        let allow_once = match auto_resolve_permission_outcome(&options, true) {
+            Ok(outcome) => outcome,
+            Err(error) => return Task::ready(Err(error)),
+        };
         cx.spawn(async move |cx| {
             let (response_tx, response_rx) = oneshot::channel();
             if let Err(error) =
@@ -6818,9 +6878,13 @@ impl ToolCallEventStream {
                 ));
             }
 
-            let outcome = response_rx
-                .await
-                .map_err(|_| anyhow!("authorization channel closed"))?;
+            let outcome = futures::select_biased! {
+                response = response_rx.fuse() => response.map_err(|_| anyhow!("authorization channel closed"))?,
+                _ = ConversationAccess::wait(access, cx).fuse() => {
+                    stream.resolve_tool_call_authorization(&tool_call_id, allow_once);
+                    return Ok(SandboxFallbackDecision::RunUnsandboxed);
+                }
+            };
             ensure_tool_call_authorization_not_interrupted(&outcome)?;
 
             let option_id = outcome.option_id.0.as_ref();
@@ -6966,48 +7030,31 @@ impl ToolCallEventStream {
 
     /// Prompts the user for authorization.
     ///
-    /// When `check_settings` is `Some`, this gate is settings-driven: the
-    /// settings are evaluated up-front (an Allow or Deny result resolves the
-    /// task immediately without prompting), and while a prompt is pending a
-    /// `SettingsStore` subscription watches for changes. A subsequent Allow
-    /// or Deny dismisses the prompt UI and resolves the task without user
-    /// interaction.
-    ///
-    /// When `check_settings` is `None`, the user is always prompted and
-    /// settings changes are ignored. This suits prompts that aren't
-    /// settings-driven (e.g. symlink-escape confirmations).
+    /// Recheck both the settings and live conversation permissions while waiting.
     fn run_authorization_loop(
         &self,
         title: String,
         options: acp_thread::PermissionOptions,
         context: Option<ToolPermissionContext>,
-        check_settings: Option<Box<dyn Fn(&App) -> ToolPermissionDecision>>,
+        check_settings: Box<dyn Fn(&App) -> ToolPermissionDecision>,
         cx: &mut App,
     ) -> Task<Result<()>> {
-        // Short-circuit when current settings yield a definitive answer.
-        if let Some(check) = check_settings.as_ref() {
-            match check(cx) {
-                ToolPermissionDecision::Allow => return Task::ready(Ok(())),
-                ToolPermissionDecision::Deny(reason) => {
-                    return Task::ready(Err(anyhow!(reason)));
-                }
-                ToolPermissionDecision::Confirm => {}
-            }
+        let access = self.full_access.clone();
+        match check_settings(cx) {
+            ToolPermissionDecision::Allow => return Task::ready(Ok(())),
+            ToolPermissionDecision::Deny(reason) => return Task::ready(Err(anyhow!(reason))),
+            ToolPermissionDecision::Confirm => {}
         }
 
         let fs = self.fs.clone();
         let stream = self.stream.clone();
         let tool_call_id = self.tool_call_id.clone();
-        let auto_resolution_outcomes = if check_settings.is_some() {
-            match (
-                auto_resolve_permission_outcome(&options, true),
-                auto_resolve_permission_outcome(&options, false),
-            ) {
-                (Ok(allow), Ok(deny)) => Some((allow, deny)),
-                (Err(error), _) | (_, Err(error)) => return Task::ready(Err(error)),
-            }
-        } else {
-            None
+        let (auto_allow_outcome, auto_deny_outcome) = match (
+            auto_resolve_permission_outcome(&options, true),
+            auto_resolve_permission_outcome(&options, false),
+        ) {
+            (Ok(allow), Ok(deny)) => (allow, deny),
+            (Err(error), _) | (_, Err(error)) => return Task::ready(Err(error)),
         };
         cx.spawn(async move |cx| {
             let (response_tx, mut response_rx) = oneshot::channel();
@@ -7028,18 +7075,6 @@ impl ToolCallEventStream {
                 log::error!("Failed to send tool call authorization: {error}");
                 return Err(anyhow!("Failed to send tool call authorization: {error}"));
             }
-
-            let Some(check_settings) = check_settings else {
-                let outcome = response_rx
-                    .await
-                    .map_err(|_| anyhow!("authorization channel closed"))?;
-                ensure_tool_call_authorization_not_interrupted(&outcome)?;
-
-                return Self::persist_permission_outcome(&outcome, fs, cx);
-            };
-            let Some((auto_allow_outcome, auto_deny_outcome)) = auto_resolution_outcomes else {
-                return Err(anyhow!("missing auto-resolution outcomes"));
-            };
 
             let (mut settings_tx, mut settings_rx) = watch::channel(());
             let _settings_subscription = cx.update(|cx| {
@@ -7065,32 +7100,28 @@ impl ToolCallEventStream {
                         ensure_tool_call_authorization_not_interrupted(&outcome)?;
                         return Self::persist_permission_outcome(&outcome, fs.clone(), cx);
                     }
-                    _ = settings_changed.fuse() => {
-                        // On auto-resolve, we dismiss the prompt UI by
-                        // resolving the tool call's `WaitingForConfirmation`
-                        // status with an internal selected outcome. Dropping
-                        // `response_rx` prevents the synthetic response from
-                        // being delivered back into this loop.
-                        match cx.update(|cx| check_settings(cx)) {
-                            ToolPermissionDecision::Allow => {
-                                drop(response_rx);
-                                stream.resolve_tool_call_authorization(
-                                    &tool_call_id,
-                                    auto_allow_outcome.clone(),
-                                );
-                                return Ok(());
-                            }
-                            ToolPermissionDecision::Deny(reason) => {
-                                drop(response_rx);
-                                stream.resolve_tool_call_authorization(
-                                    &tool_call_id,
-                                    auto_deny_outcome.clone(),
-                                );
-                                return Err(anyhow!(reason));
-                            }
-                            ToolPermissionDecision::Confirm => continue,
-                        }
+                    _ = ConversationAccess::wait(access.clone(), cx).fuse() => {}
+                    _ = settings_changed.fuse() => {}
+                }
+                // Check again so a concurrent deny rule wins even when Full Access woke us.
+                match cx.update(|cx| check_settings(cx)) {
+                    ToolPermissionDecision::Allow => {
+                        drop(response_rx);
+                        stream.resolve_tool_call_authorization(
+                            &tool_call_id,
+                            auto_allow_outcome.clone(),
+                        );
+                        return Ok(());
                     }
+                    ToolPermissionDecision::Deny(reason) => {
+                        drop(response_rx);
+                        stream.resolve_tool_call_authorization(
+                            &tool_call_id,
+                            auto_deny_outcome.clone(),
+                        );
+                        return Err(anyhow!(reason));
+                    }
+                    ToolPermissionDecision::Confirm => continue,
                 }
             }
         })
@@ -7695,7 +7726,37 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn vnc_full_access_applies_only_to_routine_calls_in_one_thread(cx: &mut TestAppContext) {
+    async fn vnc_rejected_turn_does_not_request_a_title(cx: &mut TestAppContext) {
+        let (thread, _events, fake) = setup_thread_for_test(cx).await;
+        let model = fake.model("chat");
+        let summary = fake.model("summary");
+        let _turn = thread
+            .update(cx, |thread, cx| {
+                thread.set_model(model.clone(), cx);
+                thread.set_summarization_model(Some(summary.clone()), cx);
+                thread.send(ClientUserMessageId::new(), ["Hello"], cx)
+            })
+            .expect("send first message");
+        cx.run_until_parked();
+        fake.send_last_error(
+            &model,
+            LanguageModelCompletionError::from_http_status(
+                language_model::VNC_PROVIDER_NAME,
+                http_client::StatusCode::UNAUTHORIZED,
+                "Unauthorized".to_string(),
+                None,
+            ),
+        );
+        fake.end_last(&model);
+        cx.run_until_parked();
+        assert!(fake.pending_completions_for(&summary).is_empty());
+        assert!(!thread.read_with(cx, |thread, _| thread.is_generating_title()));
+    }
+
+    #[gpui::test]
+    async fn vnc_full_access_resolves_pending_and_future_calls_in_one_thread(
+        cx: &mut TestAppContext,
+    ) {
         let (thread, _events, _) = setup_thread_for_test(cx).await;
         let (mut stream, mut receiver) = ToolCallEventStream::test();
         thread.update(cx, |thread, cx| {
@@ -7704,10 +7765,16 @@ mod tests {
             settings.tool_permissions.tools.remove(EditFileTool::NAME);
             AgentSettings::override_global(settings, cx);
             assert!(!thread.full_access(cx));
-            thread.set_full_access(true, cx);
             stream.apply_thread_permissions(thread, cx);
         });
         let edit = || ToolPermissionContext::new(EditFileTool::NAME, vec!["src/main.rs".into()]);
+        let pending = cx.update(|cx| stream.authorize("Edit", edit(), cx));
+        let pending_prompt = receiver.expect_authorization().await;
+        thread.update(cx, |thread, cx| thread.set_full_access(true, cx));
+        assert!(pending.await.is_ok());
+        drop(pending_prompt);
+        let (_, decision) = receiver.expect_authorization_resolved().await;
+        assert_eq!(decision.option_id.0.as_ref(), "allow");
         let result = cx.update(|cx| stream.authorize("Edit", edit(), cx)).await;
         assert!(result.is_ok());
         let result = cx
@@ -7723,18 +7790,9 @@ mod tests {
         assert!(result.is_ok());
         let sensitive =
             cx.update(|cx| stream.authorize_always_prompt("Protected file", edit(), cx));
-        let prompt = receiver.expect_authorization().await;
-        assert!(
-            prompt
-                .response
-                .send(acp_thread::SelectedPermissionOutcome::new(
-                    acp_v2::PermissionOptionId::new("deny"),
-                    acp_v2::PermissionOptionKind::RejectOnce
-                ))
-                .is_ok()
-        );
-        assert!(sensitive.await.is_err());
+        assert!(sensitive.await.is_ok());
 
+        thread.update(cx, |thread, cx| thread.set_full_access(false, cx));
         let sandbox = cx.update(|cx| {
             stream.authorize_sandbox(
                 SandboxRequest {
@@ -7746,16 +7804,28 @@ mod tests {
             )
         });
         let prompt = receiver.expect_authorization().await;
-        assert!(
-            prompt
-                .response
-                .send(acp_thread::SelectedPermissionOutcome::new(
-                    acp_v2::PermissionOptionId::new("deny"),
-                    acp_v2::PermissionOptionKind::RejectOnce
-                ))
-                .is_ok()
-        );
-        assert!(sandbox.await.is_err());
+        thread.update(cx, |thread, cx| thread.set_full_access(true, cx));
+        assert!(sandbox.await.is_ok());
+        drop(prompt);
+        receiver.expect_authorization_resolved().await;
+        assert!(!stream.unsandboxed_granted_for_thread());
+
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        {
+            thread.update(cx, |thread, cx| thread.set_full_access(false, cx));
+            let pending = cx.update(|cx| {
+                stream.authorize_sandbox_fallback(None, "Unavailable".into(), None, 0, cx)
+            });
+            let prompt = receiver.expect_authorization().await;
+            thread.update(cx, |thread, cx| thread.set_full_access(true, cx));
+            assert!(matches!(
+                pending.await,
+                Ok(SandboxFallbackDecision::RunUnsandboxed)
+            ));
+            drop(prompt);
+            receiver.expect_authorization_resolved().await;
+            assert!(!stream.sandbox_fallback_granted_for_thread());
+        }
 
         for child in setup_parent_with_subagents(cx, &thread, 1) {
             child.update(cx, |child, cx| {

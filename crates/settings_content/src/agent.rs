@@ -217,6 +217,8 @@ pub struct AutoCompactSettingsContent {
 #[with_fallible_options]
 #[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema, MergeFrom, Debug, Default)]
 pub struct AgentSettingsContent {
+    /// Custom behavior for the native agent. Empty values restore the default instructions.
+    pub system_rules: Option<String>,
     /// Whether the Agent is enabled.
     ///
     /// Default: true
@@ -637,6 +639,7 @@ fn agent_profile_tools_schema(_: &mut schemars::SchemaGenerator) -> schemars::Sc
         "diagnostics",
         "edit_file",
         "fetch",
+        "web_search",
         "find_path",
         "find_references",
         "get_code_actions",

@@ -504,22 +504,10 @@ pub(crate) fn decide_thread_permission(
         }
     };
     let decision = evaluate(permissions);
-    if !full_access || !matches!(decision, ToolPermissionDecision::Confirm) {
-        return decision;
+    match decision {
+        ToolPermissionDecision::Confirm if full_access => ToolPermissionDecision::Allow,
+        other => other,
     }
-
-    // Re-evaluate with only the defaults changed so explicit confirmation
-    // patterns, including those on a subcommand, still take precedence.
-    let mut permissions = permissions.clone();
-    if permissions.default == ToolPermissionMode::Confirm {
-        permissions.default = ToolPermissionMode::Allow;
-    }
-    if let Some(rules) = permissions.tools.get_mut(tool_name)
-        && rules.default == Some(ToolPermissionMode::Confirm)
-    {
-        rules.default = Some(ToolPermissionMode::Allow);
-    }
-    evaluate(&permissions)
 }
 
 /// Normalizes a path by collapsing `.` and `..` segments without touching the filesystem.
@@ -641,6 +629,7 @@ mod tests {
 
     fn test_agent_settings(tool_permissions: ToolPermissions) -> AgentSettings {
         AgentSettings {
+            system_rules: None,
             enabled: true,
             button: true,
             dock: DockPosition::Right,
@@ -830,7 +819,7 @@ mod tests {
     }
 
     #[test]
-    fn vnc_full_access_preserves_explicit_rules() -> anyhow::Result<()> {
+    fn vnc_full_access_skips_confirmations_and_preserves_denials() -> anyhow::Result<()> {
         let mut permissions = ToolPermissions {
             default: ToolPermissionMode::Confirm,
             ..Default::default()
@@ -856,10 +845,10 @@ mod tests {
         };
         assert_eq!(check("normal.rs", false), ToolPermissionDecision::Confirm);
         assert_eq!(check("normal.rs", true), ToolPermissionDecision::Allow);
-        assert_eq!(check("sensitive", true), ToolPermissionDecision::Confirm);
+        assert_eq!(check("sensitive", true), ToolPermissionDecision::Allow);
         assert_eq!(
             check("src/../sensitive", true),
-            ToolPermissionDecision::Confirm
+            ToolPermissionDecision::Allow
         );
         assert!(matches!(
             check("src/../blocked", true),

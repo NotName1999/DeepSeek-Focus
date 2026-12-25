@@ -11960,7 +11960,9 @@ mod tests {
         });
         cx.run_until_parked();
         frame(&mut cx, 400);
-        let preview = cx.debug_bounds("focus-tool-preview-0").expect("preview");
+        let preview = cx
+            .debug_bounds("completed-tool-0")
+            .expect("compact file row");
         cx.simulate_click(preview.center(), Modifiers::default());
         frame(&mut cx, 90);
         frame(&mut cx, 90);
@@ -11969,14 +11971,25 @@ mod tests {
             panel.active_thread_view(cx).expect("first")
         });
         let list = view.read_with(&cx, |view, _| view.list_state.clone());
+        let output = cx
+            .debug_bounds("tool-body-scroll-0")
+            .expect("file viewport");
+        let output_position = |cx: &mut VisualTestContext| {
+            cx.debug_bounds("tool-call-output-0-0")
+                .expect("file contents")
+                .top()
+        };
+        let original = output_position(&mut cx);
+        let position = list.logical_scroll_top();
         cx.simulate_event(gpui::ScrollEvent {
-            position: list.viewport_bounds().center(),
+            position: output.center(),
             delta: gpui::ScrollDelta::Lines(gpui::point(0., -8.)),
             ..Default::default()
         });
         frame(&mut cx, 120);
-        let position = list.logical_scroll_top();
-        assert!(position.offset_in_item > px(0.));
+        let reading = output_position(&mut cx);
+        assert!(reading < original);
+        assert_eq!(list.logical_scroll_top(), position);
         let viewport = list.viewport_bounds();
         let composer = cx.debug_bounds("focus-composer").expect("composer");
         open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
@@ -12009,7 +12022,7 @@ mod tests {
         frame(&mut cx, 160);
         assert_eq!(list.viewport_bounds(), viewport);
         assert_eq!(list.logical_scroll_top(), position);
-        assert!(cx.debug_bounds("tool-call-output-0-0").is_some());
+        assert_eq!(output_position(&mut cx), reading);
         view.read_with(&cx, |view, cx| {
             assert_eq!(view.message_editor.read(cx).text(cx), "Unsent message");
         });

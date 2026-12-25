@@ -133,6 +133,31 @@ impl ThreadRecovery {
     }
 }
 
+#[derive(IntoElement)]
+struct ActivityList<T: ui::ScrollableHandle> {
+    id: &'static str,
+    handle: T,
+    content: AnyElement,
+}
+
+impl<T: ui::ScrollableHandle> RenderOnce for ActivityList<T> {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        div()
+            .relative()
+            .w_full()
+            .min_w_0()
+            .child(self.content)
+            .custom_scrollbars(
+                ui::Scrollbars::always_visible(ui::ScrollAxes::Vertical)
+                    .id(self.id)
+                    .tracked_scroll_handle(&self.handle)
+                    .notify_content(),
+                window,
+                cx,
+            )
+    }
+}
+
 struct GeneratingSpinner {
     variant: SpinnerVariant,
 }
@@ -581,6 +606,11 @@ impl PermissionSelection {
     }
 }
 
+struct PendingSave {
+    deadline: Rc<std::cell::Cell<gpui::Instant>>,
+    task: Task<()>,
+}
+
 pub struct ThreadView {
     pub(crate) root_thread_id: ThreadId,
     pub session_id: acp_v2::SessionId,
@@ -618,6 +648,8 @@ pub struct ThreadView {
     /// its allow buttons stay disabled. See [`Self::sandbox_confusable_findings`].
     acknowledged_confusable_warnings: HashSet<acp_v2::ToolCallId>,
     pub subagent_scroll_handles: RefCell<HashMap<acp_v2::SessionId, ScrollHandle>>,
+    edits_scroll: gpui::UniformListScrollHandle,
+    queue_scroll: ScrollHandle,
     pub edits_expanded: bool,
     pub plan_expanded: bool,
     pub queue_expanded: bool,
@@ -639,11 +671,10 @@ pub struct ThreadView {
     pub history_unavailable: bool,
     elicitation_form_states: HashMap<ElicitationEntryId, ElicitationFormState>,
     pub _cancel_task: Option<Task<()>>,
-    _save_task: Option<Task<()>>,
+    pending_save: Option<PendingSave>,
     pending_scroll_save: bool,
     _draft_resolve_task: Option<Task<()>>,
     _sandbox_status_refresh_task: Option<Task<()>>,
-    pub hovered_edited_file_buttons: Option<usize>,
     pub current_submission: Option<SubmissionId>,
     revealed_unsettled_submissions: HashSet<SubmissionId>,
     submission_reveal_tasks: HashMap<SubmissionId, Task<()>>,
@@ -1236,6 +1267,8 @@ impl ThreadView {
             collapsed_sandbox_network_details: HashSet::default(),
             acknowledged_confusable_warnings: HashSet::default(),
             subagent_scroll_handles: RefCell::new(HashMap::default()),
+            edits_scroll: gpui::UniformListScrollHandle::new(),
+            queue_scroll: ScrollHandle::new(),
             edits_expanded: false,
             plan_expanded: false,
             queue_expanded: true,
@@ -1256,11 +1289,10 @@ impl ThreadView {
             new_server_version_available: None,
             elicitation_form_states: HashMap::default(),
             _cancel_task: None,
-            _save_task: None,
+            pending_save: None,
             pending_scroll_save: false,
             _draft_resolve_task: None,
             _sandbox_status_refresh_task: None,
-            hovered_edited_file_buttons: None,
             current_submission,
             revealed_unsettled_submissions,
             submission_reveal_tasks: HashMap::default(),
@@ -1326,25 +1358,43 @@ impl ThreadView {
     /// Schedule a throttled save of the thread state (draft prompt, scroll position, etc.).
     /// Multiple calls within `SERIALIZATION_THROTTLE_TIME` are coalesced into a single save.
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
-        self._save_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(SERIALIZATION_THROTTLE_TIME)
-                .await;
-            this.update(cx, |this, cx| {
-                if let Some(thread) = this.as_native_thread(cx) {
-                    // The native scroll event precedes the last smooth-scroll frame.
-                    thread.update(cx, |thread, cx| {
-                        if std::mem::take(&mut this.pending_scroll_save) {
-                            let position = (!this.list_state.is_following_tail())
-                                .then(|| this.list_state.logical_scroll_top());
-                            thread.set_ui_scroll_position(position);
-                        }
-                        cx.notify();
-                    });
+        let deadline = cx.background_executor().now() + SERIALIZATION_THROTTLE_TIME;
+        // High-resolution wheels can emit many events per frame. Keep one timer alive
+        // until the last input settles instead of spawning and cancelling one per event.
+        if let Some(save) = &self.pending_save
+            && !save.task.is_ready()
+        {
+            save.deadline.set(deadline);
+            return;
+        }
+        let deadline = Rc::new(std::cell::Cell::new(deadline));
+        let task = cx.spawn({
+            let deadline = deadline.clone();
+            async move |this, cx| {
+                loop {
+                    let now = cx.background_executor().now();
+                    if now >= deadline.get() {
+                        break;
+                    }
+                    cx.background_executor().timer(deadline.get() - now).await;
                 }
-            })
-            .ok();
-        }));
+                this.update(cx, |this, cx| {
+                    if let Some(thread) = this.as_native_thread(cx) {
+                        // The native scroll event precedes the last smooth-scroll frame.
+                        thread.update(cx, |thread, cx| {
+                            if std::mem::take(&mut this.pending_scroll_save) {
+                                let position = (!this.list_state.is_following_tail())
+                                    .then(|| this.list_state.logical_scroll_top());
+                                thread.set_ui_scroll_position(position);
+                            }
+                            cx.notify();
+                        });
+                    }
+                })
+                .log_err();
+            }
+        });
+        self.pending_save = Some(PendingSave { deadline, task });
     }
 
     pub fn handle_message_editor_event(
@@ -2256,7 +2306,13 @@ impl ThreadView {
         self.editing_message.take();
 
         cx.spawn_in(window, async move |this, cx| {
-            let (mut content, tracked_buffers) = contents.await?;
+            let (mut content, tracked_buffers) = match contents.await {
+                Ok(contents) => contents,
+                Err(error) => {
+                    this.update(cx, |this, cx| this.handle_thread_error(error, cx))?;
+                    return Ok(());
+                }
+            };
 
             cx.update(|window, cx| {
                 message_editor.update(cx, |message_editor, cx| {
@@ -2890,7 +2946,13 @@ impl ThreadView {
         let contents = self.resolve_message_contents(&message_editor, cx);
 
         cx.spawn_in(window, async move |this, cx| {
-            let (content, tracked_buffers) = contents.await?;
+            let (content, tracked_buffers) = match contents.await {
+                Ok(contents) => contents,
+                Err(error) => {
+                    this.update(cx, |this, cx| this.handle_thread_error(error, cx))?;
+                    return Ok(());
+                }
+            };
 
             if content.is_empty() {
                 return Ok::<(), anyhow::Error>(());
@@ -3001,10 +3063,16 @@ impl ThreadView {
         }
         let contents_task = entry
             .editor
-            .update(cx, |editor, cx| editor.contents(false, cx));
+            .update(cx, |editor, cx| editor.queued_contents(cx));
 
         cx.spawn(async move |this, cx| {
-            let (content, tracked_buffers) = contents_task.await?;
+            let (content, tracked_buffers) = match contents_task.await {
+                Ok(contents) => contents,
+                Err(error) => {
+                    this.update(cx, |this, cx| this.handle_thread_error(error, cx))?;
+                    return Ok(());
+                }
+            };
 
             this.update(cx, |this, cx| {
                 if let Some(entry) = this.message_queue.entry_by_id_mut(id) {
@@ -3065,6 +3133,15 @@ impl ThreadView {
         let Some(entry) = self.message_queue.entry_by_id(id) else {
             return false;
         };
+        if !self.session_capabilities.read().supports_images()
+            && entry
+                .content
+                .iter()
+                .any(|block| matches!(block, acp_v2::ContentBlock::Image(_)))
+        {
+            self.handle_thread_error(anyhow!(crate::message_editor::IMAGE_MODEL_WARNING), cx);
+            return false;
+        }
         if let Err(error) = self.thread.read(cx).validate_prompt_content(&entry.content) {
             self.handle_thread_error(error, cx);
             return false;
@@ -4080,7 +4157,6 @@ impl ThreadView {
     ) -> Option<AnyElement> {
         let thread = self.thread.read(cx);
         let action_log = thread.action_log();
-        let telemetry = ActionLogTelemetry::from(thread);
         let changed_buffers = action_log.read(cx).changed_buffers(cx).collect::<Vec<_>>();
         let plan = thread.plan().filter(|plan| !plan.is_empty(cx));
         let has_plan = plan.is_some();
@@ -4118,13 +4194,22 @@ impl ThreadView {
         let queue_expanded = self.queue_expanded;
 
         let max_content_width = AgentSettings::get_global(cx).max_content_width;
+        let max_content_width = if workspace::video_skin::installed(cx) {
+            Some(focus_content_width(max_content_width))
+        } else {
+            max_content_width
+        };
         // Drop shadows have no opaque surface to blend into on a transparent
         // window, so they render as a dark halo; only apply them when opaque.
         let opaque_window =
             cx.theme().window_background_appearance() == gpui::WindowBackgroundAppearance::Opaque;
 
         h_flex()
+            .debug_selector(|| "agent-activity-bar".into())
             .w_full()
+            .when(workspace::video_skin::installed(cx), |this| {
+                this.pt_2().flex_none()
+            })
             .px_2()
             .justify_center()
             .child(
@@ -4134,11 +4219,11 @@ impl ThreadView {
                     .flex_shrink_1()
                     .flex_grow_0()
                     .max_w_full()
-                    .bg(self.activity_bar_bg(cx))
-                    .border_1()
-                    .border_b_0()
-                    .border_color(cx.theme().colors().border)
-                    .rounded_t_md()
+                    .gap_1p5()
+                    .rounded(px(10.))
+                    .when(has_awaiting_permission || has_plan, |bar| {
+                        bar.bg(self.activity_bar_bg(cx))
+                    })
                     .when(opaque_window, |this| {
                         this.shadow(vec![
                             gpui::BoxShadow::new(px(1.), px(-1.), gpui::black().opacity(0.12))
@@ -4163,31 +4248,44 @@ impl ThreadView {
                     .when(
                         !changed_buffers.is_empty() && thread.parent_session_id().is_none(),
                         |this| {
-                            this.child(self.render_edits_summary(
-                                &changed_buffers,
-                                edits_expanded,
-                                pending_edits,
-                                cx,
-                            ))
-                            .when(edits_expanded, |parent| {
-                                parent.child(self.render_edited_files(
-                                    action_log,
-                                    telemetry.clone(),
-                                    &changed_buffers,
-                                    pending_edits,
-                                    cx,
-                                ))
-                            })
+                            this.child(
+                                v_flex()
+                                    .rounded(px(10.))
+                                    .overflow_hidden()
+                                    .border_1()
+                                    .border_color(cx.theme().colors().border)
+                                    .bg(cx.theme().colors().surface_background)
+                                    .child(self.render_edits_summary(
+                                        &changed_buffers,
+                                        edits_expanded,
+                                        pending_edits,
+                                        cx,
+                                    ))
+                                    .when(edits_expanded, |parent| {
+                                        parent.child(self.render_edited_files(
+                                            action_log,
+                                            ActionLogTelemetry::from(thread),
+                                            changed_buffers,
+                                            pending_edits,
+                                            cx,
+                                        ))
+                                    }),
+                            )
                         },
                     )
                     .when(!queue_is_empty, |this| {
-                        this.when(has_plan || !changed_buffers.is_empty(), |this| {
-                            this.child(Divider::horizontal().color(DividerColor::Border))
-                        })
-                        .child(self.render_message_queue_summary(window, cx))
-                        .when(queue_expanded, |parent| {
-                            parent.child(self.render_message_queue_entries(window, cx))
-                        })
+                        this.child(
+                            v_flex()
+                                .rounded(px(10.))
+                                .overflow_hidden()
+                                .border_1()
+                                .border_color(cx.theme().colors().border)
+                                .bg(cx.theme().colors().surface_background)
+                                .child(self.render_message_queue_summary(window, cx))
+                                .when(queue_expanded, |parent| {
+                                    parent.child(self.render_message_queue_entries(window, cx))
+                                }),
+                        )
                     }),
             )
             .into_any()
@@ -4198,31 +4296,28 @@ impl ThreadView {
         &self,
         action_log: &Entity<ActionLog>,
         telemetry: ActionLogTelemetry,
-        changed_buffers: &[(Entity<Buffer>, Entity<BufferDiff>)],
+        mut changed_buffers: Vec<(Entity<Buffer>, Entity<BufferDiff>)>,
         pending_edits: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let editor_bg_color = cx.theme().colors().editor_background;
-
-        // Sort edited files alphabetically for consistency with Git diff view
-        let mut sorted_buffers: Vec<_> = changed_buffers.iter().collect();
-        sorted_buffers.sort_by(|(buffer_a, _), (buffer_b, _)| {
-            let path_a = buffer_a.read(cx).file().map(|f| f.path().clone());
-            let path_b = buffer_b.read(cx).file().map(|f| f.path().clone());
-            path_a.cmp(&path_b)
+        let action_log = action_log.clone();
+        changed_buffers.retain(|(buffer, _)| buffer.read(cx).file().is_some());
+        changed_buffers.sort_by_cached_key(|(buffer, _)| {
+            buffer.read(cx).file().map(|file| file.path().clone())
         });
 
-        v_flex()
-            .id("edited_files_list")
-            .max_h_40()
-            .overflow_y_scroll()
-            .child(
-                v_flex().children(sorted_buffers.into_iter().enumerate().flat_map(
-                    |(index, (buffer, diff))| {
+        let count = changed_buffers.len();
+        let list = gpui::uniform_list(
+            "edited_files_list",
+            count,
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                range
+                    .filter_map(|index| {
+                        let (buffer, diff) = changed_buffers.get(index)?;
                         let file = buffer.read(cx).file()?;
                         let path = file.path();
                         let path_style = file.path_style(cx);
-                        let separator = file.path_style(cx).primary_separator();
+                        let separator = path_style.primary_separator();
 
                         let fallback_full_path =
                             full_path_for_empty_project_path(file.as_ref(), cx);
@@ -4237,7 +4332,7 @@ impl ThreadView {
                                         parent.display(path_style)
                                     ))
                                     .color(Color::Muted)
-                                    .size(LabelSize::XSmall)
+                                    .size(LabelSize::Small)
                                     .buffer_font(cx),
                                 )
                             }
@@ -4247,14 +4342,14 @@ impl ThreadView {
                             .file_name()
                             .map(|name| {
                                 Label::new(name.to_string())
-                                    .size(LabelSize::XSmall)
+                                    .size(LabelSize::Small)
                                     .buffer_font(cx)
                                     .ml_1()
                             })
                             .or_else(|| {
                                 fallback_full_path.as_ref().map(|path| {
                                     Label::new(path.clone())
-                                        .size(LabelSize::XSmall)
+                                        .size(LabelSize::Small)
                                         .buffer_font(cx)
                                         .ml_1()
                                 })
@@ -4274,71 +4369,88 @@ impl ThreadView {
 
                         let file_stats = DiffStats::single_file(diff.read(cx));
 
-                        let buttons = self.render_edited_files_buttons(
+                        let buttons = this.render_edited_files_buttons(
                             index,
                             buffer,
-                            action_log,
+                            &action_log,
                             &telemetry,
                             pending_edits,
-                            editor_bg_color,
+                            cx.theme().colors().elevated_surface_background,
                             cx,
                         );
 
-                        let element = h_flex()
-                            .group("edited-code")
-                            .id(("file-container", index))
-                            .relative()
-                            .min_w_0()
-                            .p_1p5()
-                            .gap_2()
-                            .justify_between()
-                            .bg(editor_bg_color)
-                            .when(index < changed_buffers.len() - 1, |parent| {
-                                parent.border_color(cx.theme().colors().border).border_b_1()
-                            })
-                            .child(
-                                h_flex()
-                                    .id(("file-name-path", index))
-                                    .cursor_pointer()
-                                    .pr_0p5()
-                                    .gap_0p5()
-                                    .rounded_xs()
-                                    .child(file_icon)
-                                    .children(file_name)
-                                    .children(file_path)
-                                    .child(
-                                        DiffStat::new(
-                                            "file",
-                                            file_stats.lines_added as usize,
-                                            file_stats.lines_removed as usize,
+                        let element =
+                            h_flex()
+                                .group("edited-code")
+                                .id(("file-container", index))
+                                .debug_selector(move || format!("focus-changed-file-{index}"))
+                                .relative()
+                                .min_w_0()
+                                .h(px(34.))
+                                .rounded(px(6.))
+                                .px_2()
+                                .gap_2()
+                                .hover(|style| style.bg(cx.theme().colors().element_hover))
+                                .child(
+                                    h_flex()
+                                        .id(("file-name-path", index))
+                                        .cursor_pointer()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .gap_1p5()
+                                        .child(file_icon)
+                                        .children(
+                                            file_name
+                                                .map(|name| name.size(LabelSize::Small).truncate()),
                                         )
-                                        .label_size(LabelSize::XSmall),
-                                    )
-                                    .hover(|s| s.bg(cx.theme().colors().element_hover))
-                                    .tooltip({
-                                        move |_, cx| {
-                                            Tooltip::with_meta(
-                                                "Go to File",
-                                                None,
-                                                full_path.clone(),
-                                                cx,
+                                        .child(
+                                            div().min_w_0().flex_1().overflow_hidden().children(
+                                                file_path.map(|path| path.truncate_start()),
+                                            ),
+                                        )
+                                        .child(
+                                            DiffStat::new(
+                                                "file",
+                                                file_stats.lines_added as usize,
+                                                file_stats.lines_removed as usize,
                                             )
-                                        }
-                                    })
-                                    .on_click({
-                                        let buffer = buffer.clone();
-                                        cx.listener(move |this, _, window, cx| {
-                                            this.open_edited_buffer(&buffer, window, cx);
+                                            .label_size(LabelSize::Small),
+                                        )
+                                        .hover(|s| s.bg(cx.theme().colors().element_hover))
+                                        .tooltip({
+                                            move |_, cx| {
+                                                Tooltip::with_meta(
+                                                    "Go to File",
+                                                    None,
+                                                    full_path.clone(),
+                                                    cx,
+                                                )
+                                            }
                                         })
-                                    }),
-                            )
-                            .child(buttons);
+                                        .on_click({
+                                            let buffer = buffer.clone();
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.open_edited_buffer(&buffer, window, cx);
+                                            })
+                                        }),
+                                )
+                                .child(buttons);
 
-                        Some(element)
-                    },
-                )),
-            )
-            .into_any_element()
+                        Some(div().h(px(36.)).w_full().py(px(1.)).child(element))
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&self.edits_scroll)
+        .w_full()
+        .h(px(36. * count as f32))
+        .max_h(rems(8.));
+        div().p_1().w_full().child(ActivityList {
+            id: "changed-files-scroll",
+            handle: self.edits_scroll.clone(),
+            content: list.into_any_element(),
+        })
     }
 
     fn render_edited_files_buttons(
@@ -4352,21 +4464,14 @@ impl ThreadView {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         h_flex()
-            .id("edited-buttons-container")
+            .id(("edited-buttons-container", index))
+            .rounded(px(6.))
             .visible_on_hover("edited-code")
             .absolute()
             .right_0()
             .px_1()
             .gap_1()
             .bg(editor_bg_color)
-            .on_hover(cx.listener(move |this, is_hovered, _window, cx| {
-                if *is_hovered {
-                    this.hovered_edited_file_buttons = Some(index);
-                } else if this.hovered_edited_file_buttons == Some(index) {
-                    this.hovered_edited_file_buttons = None;
-                }
-                cx.notify();
-            }))
             .child(
                 Button::new("review", "Review")
                     .label_size(LabelSize::Small)
@@ -4893,7 +4998,8 @@ impl ThreadView {
         };
 
         h_flex()
-            .p_1()
+            .px_2()
+            .py_1p5()
             .w_full()
             .gap_1()
             .justify_between()
@@ -4903,9 +5009,15 @@ impl ThreadView {
             .child(
                 h_flex()
                     .id("queue_summary")
+                    .cursor_pointer()
                     .gap_1()
                     .child(Disclosure::new("queue_disclosure", self.queue_expanded))
-                    .child(Label::new(title).size(LabelSize::Small).color(Color::Muted))
+                    .child(
+                        Icon::new(IconName::Workflow)
+                            .size(IconSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .child(Label::new(title).size(LabelSize::Small))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.queue_expanded = !this.queue_expanded;
                         cx.notify();
@@ -5140,7 +5252,7 @@ impl ThreadView {
             .overflow_y_scroll()
             .child(
                 v_flex().children(entries.iter().enumerate().flat_map(|(index, entry)| {
-                    let entry_bg = cx.theme().colors().editor_background;
+                    let entry_bg = cx.theme().colors().surface_background;
                     let tooltip_text: SharedString =
                         entry.content.read(cx).source().to_string().into();
                     let (icon_name, icon_color) = match &entry.source.status {
@@ -5375,7 +5487,8 @@ impl ThreadView {
         let focus_handle = self.focus_handle(cx);
 
         h_flex()
-            .p_1()
+            .px_2()
+            .py_1p5()
             .justify_between()
             .flex_wrap()
             .when(expanded, |this| {
@@ -5384,6 +5497,7 @@ impl ThreadView {
             .child(
                 h_flex()
                     .id("edits-container")
+                    .debug_selector(|| "focus-changes-summary".into())
                     .cursor_pointer()
                     .gap_1()
                     .child(Disclosure::new("edits-disclosure", expanded))
@@ -5401,16 +5515,28 @@ impl ThreadView {
                                 ))
                                 .color(Color::Muted)
                                 .size(LabelSize::Small)
-                                .with_animation(
-                                    "edit-label",
-                                    Animation::new(Duration::from_secs(2))
-                                        .repeat()
-                                        .with_easing(pulsating_between(0.3, 0.7)),
-                                    |label, delta| label.alpha(delta),
-                                ),
+                                .map(|label| {
+                                    if cx.reduce_motion() {
+                                        return label.into_any_element();
+                                    }
+                                    label
+                                        .with_animation(
+                                            "edit-label",
+                                            Animation::new(Duration::from_millis(1500))
+                                                .repeat()
+                                                .with_easing(pulsating_between(0.65, 1.)),
+                                            |label, delta| label.alpha(delta),
+                                        )
+                                        .into_any_element()
+                                }),
                             )
                         } else {
-                            let stats = DiffStats::all_files(changed_buffers.iter().cloned(), cx);
+                            let mut stats = DiffStats::default();
+                            for (_, diff) in changed_buffers {
+                                let file = DiffStats::single_file(diff.read(cx));
+                                stats.lines_added += file.lines_added;
+                                stats.lines_removed += file.lines_removed;
+                            }
                             let dot_divider = || {
                                 Label::new("•")
                                     .size(LabelSize::XSmall)
@@ -5418,10 +5544,11 @@ impl ThreadView {
                             };
 
                             this.child(
-                                Label::new("Edits")
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted),
+                                Icon::new(IconName::FileDiff)
+                                    .size(IconSize::Small)
+                                    .color(Color::Accent),
                             )
+                            .child(Label::new("Changes").weight(gpui::FontWeight::SEMIBOLD))
                             .child(dot_divider())
                             .child(
                                 Label::new(format!(
@@ -5488,6 +5615,7 @@ impl ThreadView {
                     )
                     .child(
                         Button::new("keep-all-changes", "Keep All")
+                            .style(ButtonStyle::Tinted(ui::TintColor::Accent))
                             .label_size(LabelSize::Small)
                             .disabled(pending_edits)
                             .when(pending_edits, |this| {
@@ -5636,48 +5764,91 @@ impl ThreadView {
             return None;
         }
         let active = thread.read(cx).full_access(cx);
-        let allowed = thread.read(cx).can_enable_full_access(cx);
-        Some(h_flex()
-            .debug_selector(|| "thread-permissions".into())
-            .child(Button::new("thread-permissions", if active { "Full Access" } else { "Permissions" })
-            .label_size(LabelSize::Small)
-            .disabled(!allowed)
-            .when(active, |button| button.start_icon(Icon::new(IconName::Warning)).style(ButtonStyle::Tinted(ui::TintColor::Warning)))
-            .tooltip(Tooltip::text(if !allowed {
-                "Full Access requires a trusted workspace"
-            } else if active {
-                "Restore normal permissions for this conversation"
+        let view = cx.weak_entity();
+        let trigger = Button::new(
+            "thread-permissions",
+            if active { "Full Access" } else { "Permissions" },
+        )
+        .label_size(LabelSize::Small)
+        .start_icon(
+            Icon::new(if active {
+                IconName::LockOff
             } else {
-                "Bypass routine permission prompts for this conversation"
-            }))
-            .on_click(cx.listener(move |_, _, window, cx| {
-                if thread.read(cx).full_access(cx) {
-                    thread.update(cx, |thread, cx| thread.set_full_access(false, cx));
-                    cx.notify();
-                    return;
-                }
-                let answer = window.prompt(
-                    gpui::PromptLevel::Warning,
-                    "Enable Full Access for this conversation?",
-                    Some("Bypass routine permissions for enabled tools, including commands, file edits and third-party tools. Explicit restrictions, protected files and sandbox checks still apply. Changing profiles or reloading the conversation turns this off."),
-                    &["Cancel", "Enable Full Access"],
-                    cx,
-                );
-                let thread = thread.downgrade();
-                cx.spawn_in(window, async move |this, cx| {
-                    if answer.await? == 1 {
-                        this.update(cx, |this, cx| {
-                            if let Some(thread) = thread.upgrade()
-                                && this.as_native_thread(cx).as_ref() == Some(&thread)
-                            {
-                                thread.update(cx, |thread, cx| thread.set_full_access(true, cx));
-                                cx.notify();
-                            }
-                        })?;
-                    }
-                    anyhow::Ok(())
-                }).detach_and_log_err(cx);
-            }))))
+                IconName::AccessShield
+            })
+            .size(IconSize::Small),
+        )
+        .when(active, |button| {
+            button.style(ButtonStyle::Tinted(ui::TintColor::Warning))
+        });
+        Some(h_flex().debug_selector(|| "thread-permissions".into()).child(
+            PopoverMenu::new("conversation-access")
+                .trigger_with_tooltip(trigger, Tooltip::text("Conversation permissions"))
+                .anchor(gpui::Anchor::BottomLeft)
+                .offset(gpui::point(px(0.), px(-5.)))
+                .menu(move |window, cx| {
+                    let thread = thread.clone();
+                    let view = view.clone();
+                    let active = thread.read(cx).full_access(cx);
+                    let allowed = thread.read(cx).can_enable_full_access(cx);
+                    Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                        menu.custom_row(move |_, _| {
+                            v_flex().w(px(284.)).p_2().gap_2()
+                                .child(h_flex().gap_2()
+                                    .child(Icon::new(if active { IconName::LockOff } else { IconName::AccessShield })
+                                        .color(if active { Color::Warning } else { Color::Accent }))
+                                    .child(Label::new(if active { "Full Access is on" } else { "Full Access is off" })))
+                                .child(Label::new(if !allowed {
+                                    "Trust this workspace to enable Full Access."
+                                } else {
+                                    "Run enabled tools, commands and edits without approval, including pending requests and requests to run outside the sandbox. Explicit denials still apply."
+                                }).size(LabelSize::Small).color(Color::Muted))
+                                .child(Label::new("This conversation only · Resets on profile change or reload").size(LabelSize::XSmall).color(Color::Muted))
+                                .into_any_element()
+                        }).when(allowed, |menu| {
+                            menu.separator().entry(if active { "Turn Off Full Access" } else { "Enable Full Access" },
+                                None, move |_, cx| {
+                                    if let Some(view) = view.upgrade() && view.read(cx).as_native_thread(cx).as_ref() == Some(&thread) {
+                                        thread.update(cx, |thread, cx| thread.set_full_access(!active, cx));
+                                        view.update(cx, |_, cx| cx.notify());
+                                    }
+                                })
+                        })
+                    }))
+                })
+        ))
+    }
+
+    fn render_quota(&self, cx: &App) -> Option<impl IntoElement + use<>> {
+        let thread = self.as_native_thread(cx)?;
+        let model = thread.read(cx).model()?;
+        if model.provider_id != language_model::VNC_PROVIDER_ID {
+            return None;
+        }
+        let provider = LanguageModelRegistry::read_global(cx).provider(&model.provider_id)?;
+        let model = model.id.clone();
+        Some(
+            h_flex()
+                .flex_none()
+                .debug_selector(|| "thread-quota".into())
+                .child(
+                    PopoverMenu::new("model-quota")
+                        .trigger_with_tooltip(
+                            Button::new("check-quota", "Quota")
+                                .start_icon(Icon::new(IconName::QuotaGauge).size(IconSize::Small))
+                                .label_size(LabelSize::Small),
+                            Tooltip::text("Check spending and limits for this model and account"),
+                        )
+                        .anchor(gpui::Anchor::BottomRight)
+                        .offset(gpui::point(px(0.), px(-5.)))
+                        .menu(move |window, cx| {
+                            let view = provider.quota_view(&model, cx)?;
+                            Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                                menu.embedded_view(view)
+                            }))
+                        }),
+                ),
+        )
     }
 
     fn render_workspace_picker(&self, cx: &App) -> impl IntoElement {
@@ -5906,6 +6077,7 @@ impl ThreadView {
                                     .when(!video_skin, |this| {
                                         this.children(self.mode_selector.clone())
                                     })
+                                    .children(self.render_quota(cx))
                                     .children(self.model_selector.clone()),
                             })
                             .child(self.render_send_button(cx)),
@@ -5936,7 +6108,7 @@ impl ThreadView {
                             Icon::new(if self.agent_id == *agent::ZED_AGENT_ID {
                                 IconName::AiDeepSeek
                             } else {
-                                IconName::Sparkle
+                                IconName::Workflow
                             })
                             .size(IconSize::Custom(rems_from_px(38_f32)))
                             .color(focus_accent(light)),
@@ -6119,9 +6291,10 @@ impl ThreadView {
         let can_fast_track = self.message_queue.can_fast_track();
         let is_native = self.as_native_thread(cx).is_some();
 
-        v_flex()
+        let queue = v_flex()
             .id("message_queue_list")
-            .max_h_40()
+            .track_scroll(&self.queue_scroll)
+            .max_h(rems(7.))
             .overflow_y_scroll()
             .children(self.message_queue.iter().enumerate().map(|(index, entry)| {
                 let entry_id = entry.id;
@@ -6291,8 +6464,12 @@ impl ThreadView {
                                     })),
                             )
                     })
-            }))
-            .into_any_element()
+            }));
+        ActivityList {
+            id: "queued-messages-scroll",
+            handle: self.queue_scroll.clone(),
+            content: queue.into_any_element(),
+        }
     }
 
     fn supports_split_token_display(&self, cx: &App) -> bool {
@@ -6870,7 +7047,7 @@ impl ThreadView {
                 return None;
             }
             return Some(
-                self.render_effort_selector(effort_levels, selected_effort, true, cx)
+                self.render_effort_selector(effort_levels, selected_effort, true, true, cx)
                     .into_any_element(),
             );
         }
@@ -6934,12 +7111,9 @@ impl ThreadView {
             return Some(thinking_toggle.into_any_element());
         }
 
-        if !thinking {
-            return Some(thinking_toggle.into_any_element());
-        }
-
         let left_btn = thinking_toggle;
-        let right_btn = self.render_effort_selector(effort_levels, selected_effort, false, cx);
+        let right_btn =
+            self.render_effort_selector(effort_levels, selected_effort, false, thinking, cx);
 
         Some(
             SplitButton::new(left_btn, right_btn.into_any_element())
@@ -6953,26 +7127,29 @@ impl ThreadView {
         supported_effort_levels: Vec<LanguageModelEffortLevel>,
         selected_effort: Option<String>,
         standalone: bool,
+        thinking: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let weak_self = cx.weak_entity();
 
-        let default_effort_level = supported_effort_levels
+        let selected = supported_effort_levels
             .iter()
-            .find(|effort_level| effort_level.is_default)
+            .find(|level| Some(level.value.as_ref()) == selected_effort.as_deref())
+            .or_else(|| {
+                supported_effort_levels
+                    .iter()
+                    .find(|level| level.is_default)
+            })
             .cloned();
 
-        let selected = selected_effort.and_then(|effort| {
-            supported_effort_levels
-                .iter()
-                .find(|level| level.value == effort)
-                .cloned()
-        });
-
         let label = selected
-            .clone()
-            .or(default_effort_level)
-            .map_or("Select Effort".into(), |effort| effort.name);
+            .as_ref()
+            .map_or_else(|| "Select Effort".into(), |effort| effort.name.clone());
+        let menu_title = if thinking {
+            "Change Thinking Effort"
+        } else {
+            "Choose an Effort to Enable Thinking"
+        };
 
         let focus_handle = self.message_editor.focus_handle(cx);
         let show_cycle_row = supported_effort_levels.len() > 1;
@@ -6983,7 +7160,7 @@ impl ThreadView {
                     h_flex()
                         .gap_2()
                         .justify_between()
-                        .child(Label::new("Change Thinking Effort"))
+                        .child(Label::new(menu_title))
                         .child(KeyBinding::for_action_in(
                             &ToggleThinkingEffortMenu,
                             &focus_handle,
@@ -7023,7 +7200,7 @@ impl ThreadView {
             .trigger_with_tooltip(trigger, tooltip)
             .menu(move |window, cx| {
                 Some(ContextMenu::build(window, cx, |mut menu, _window, _cx| {
-                    menu = menu.header("Change Thinking Effort");
+                    menu = menu.header(menu_title);
 
                     for effort_level in supported_effort_levels.clone() {
                         let is_selected = selected
@@ -7261,7 +7438,8 @@ impl ThreadView {
         let message_editor = self.message_editor.clone();
         let workspace = self.workspace.clone();
         let session_capabilities = self.session_capabilities.read();
-        let supports_images = session_capabilities.supports_images();
+        let supports_images =
+            session_capabilities.supports_images() || self.as_native_connection(cx).is_some();
         let supports_embedded_context = session_capabilities.supports_embedded_context();
         let available_skills = session_capabilities.completion_skills();
         drop(session_capabilities);
@@ -7334,7 +7512,7 @@ impl ThreadView {
                         }),
                 )
                 .when(!available_skills.is_empty(), |this| {
-                    this.submenu_with_colored_icon("Skills", IconName::Sparkle, Color::Muted, {
+                    this.submenu_with_colored_icon("Skills", IconName::Workflow, Color::Muted, {
                         let message_editor = message_editor.clone();
                         let available_skills = available_skills.clone();
                         move |mut menu, _window, _cx| {
@@ -7402,7 +7580,7 @@ impl ThreadView {
         let skill = skill.clone();
 
         ContextMenuEntry::new(label)
-            .icon(IconName::Sparkle)
+            .icon(IconName::Workflow)
             .icon_color(Color::Muted)
             .icon_size(IconSize::XSmall)
             .handler(move |window, cx| {
@@ -7891,6 +8069,11 @@ impl ThreadView {
 
     fn render_entries(&mut self, cx: &mut Context<Self>) -> List {
         let max_content_width = AgentSettings::get_global(cx).max_content_width;
+        let max_content_width = if workspace::video_skin::installed(cx) {
+            Some(focus_content_width(max_content_width))
+        } else {
+            max_content_width
+        };
         let centered_container = move |content: AnyElement| {
             h_flex().w_full().justify_center().child(
                 div()
@@ -8413,6 +8596,7 @@ impl ThreadView {
         let primary = if is_thread_bottom {
             v_flex()
                 .w_full()
+                .when(workspace::video_skin::installed(cx), |row| row.pb_3())
                 .child(primary)
                 .when(!is_assistant, |this| {
                     this.child(self.render_thread_controls(
@@ -9663,20 +9847,15 @@ impl ThreadView {
 
     fn render_collapsible_command(
         &self,
+        scroll: Option<&ScrollHandle>,
         group: SharedString,
         is_preview: bool,
         command: Entity<Markdown>,
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
-        // The label's markdown source is a fenced code block (```\n...\n```);
-        // strip the fences so the copy button yields just the command text.
-        let command_source = command.read(cx).source();
-        let command_text = command_source
-            .strip_prefix("```\n")
-            .and_then(|s| s.strip_suffix("\n```"))
-            .unwrap_or(&command_source)
-            .to_string();
+        let command_id = command.entity_id();
+        let command_source = command.read(cx).source().clone();
 
         let mut style =
             MarkdownStyle::themed(MarkdownFont::Agent, window, cx).with_agent_buffer_font(cx);
@@ -9713,7 +9892,14 @@ impl ThreadView {
                 border: false,
             });
         let copy_button_id = SharedString::from(format!("{group}-copy-command"));
-        let copy_button = CopyButton::new(copy_button_id, command_text)
+        let copy_button = CopyButton::new(copy_button_id, "")
+            .custom_on_click(move |_, cx| {
+                cx.stop_propagation();
+                let text = parse_single_fenced_code_block(&command_source)
+                    .map(|(_, code)| code)
+                    .unwrap_or(&command_source);
+                cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+            })
             .tooltip_label("Copy Command")
             .visible_on_hover(group.clone());
 
@@ -9722,7 +9908,18 @@ impl ThreadView {
             .relative()
             .p_1p5()
             .when(is_preview, |this| this.pt_1().children(run_command_label))
-            .child(markdown_element)
+            .child(tool_motion::ToolViewport {
+                id: ("command-scroll", command_id).into(),
+                selector: "command-scroll".to_owned(),
+                handle: scroll.cloned().unwrap_or_default(),
+                max_height: rems(10.),
+                wide: false,
+                content: div()
+                    .w_full()
+                    .pr_6()
+                    .child(markdown_element)
+                    .into_any_element(),
+            })
             .child(div().absolute().top_1().right_1().child(copy_button))
     }
 
@@ -9790,6 +9987,11 @@ impl ThreadView {
             .unwrap_or_else(|| "current directory".to_string());
 
         let command_element = self.render_collapsible_command(
+            self.entry_view_state
+                .read(cx)
+                .entry(entry_ix)
+                .filter(|_| layout == ToolCallLayout::Standalone)
+                .and_then(|entry| entry.command_scroll()),
             header_group.clone(),
             false,
             tool_call.label.clone(),
@@ -10094,6 +10296,15 @@ impl ThreadView {
             layout.id_str()
         )));
 
+        let compact = layout == ToolCallLayout::Standalone
+            && crate::entry_view_state::finished_successfully(tool_call, cx)
+            && tool_call.authorization_id().is_none()
+            && !tool_motion::directory(tool_call, cx)
+            && !self.tool_motion.contains_key(&tool_call.id)
+            && !self
+                .entry_view_state
+                .read(cx)
+                .is_tool_call_expanded(&tool_call.id);
         let entering = session_motion(self.tool_arrivals.get(&tool_call.id).copied(), cx);
         div()
             .w_full()
@@ -10117,7 +10328,9 @@ impl ThreadView {
                 },
             )
             .map(|this| {
-                if tool_call.is_subagent() {
+                if compact {
+                    this.child(tool_motion::completed_row(entry_ix, tool_call, cx))
+                } else if tool_call.is_subagent() {
                     this.child(
                         self.render_subagent_tool_call(
                             active_session_id,
@@ -10253,10 +10466,21 @@ impl ThreadView {
                 .buffer_font(cx)
         };
 
-        let tool_output_display = if is_open
+        let tool_output_display: Option<AnyElement> = if is_open
             || (focus_output && self.tool_motion.contains_key(&tool_call.id))
         {
             match tool_call.status() {
+                // Rendering the Markdown fallback here would lay out every line once before
+                // the background highlighter can hand the viewport its first block.
+                ToolCallStatus::Completed if preview.preparing => div()
+                    .debug_selector(move || format!("preparing-read-{entry_ix}"))
+                    .p_3()
+                    .child(
+                        Label::new("Preparing preview…")
+                            .color(Color::Muted)
+                            .size(LabelSize::Small),
+                    )
+                    .into_any_element(),
                 ToolCallStatus::WaitingForConfirmation => {
                     let confirmation_content = v_flex()
                         .w_full()
@@ -10413,7 +10637,15 @@ impl ThreadView {
                                 .id(output_id.clone())
                                 .debug_selector(move || output_id.to_string())
                                 .child(if let Some(code) = &preview.code {
-                                    code.render(entry_ix, false, cx)
+                                    tool_motion::ReadBody {
+                                        entry: entry_ix,
+                                        code: code.clone(),
+                                        scroll: state
+                                            .entry(entry_ix)
+                                            .and_then(|entry| entry.output_scroll())
+                                            .cloned(),
+                                    }
+                                    .into_any_element()
                                 } else {
                                     self.render_tool_call_content(
                                         active_session_id,
@@ -10457,6 +10689,47 @@ impl ThreadView {
             None
         };
 
+        let tool_output_display = if !is_edit
+            && !has_image_content
+            && !needs_confirmation
+            && layout == ToolCallLayout::Standalone
+            && tool_call.terminals().next().is_none()
+        {
+            tool_output_display.map(|output| {
+                let viewport = tool_motion::ToolViewport {
+                    id: ("tool-body-scroll", entry_ix).into(),
+                    selector: format!("tool-body-scroll-{entry_ix}"),
+                    handle: state
+                        .entry(entry_ix)
+                        .and_then(|entry| entry.output_scroll())
+                        .cloned()
+                        .unwrap_or_default(),
+                    max_height: rems(18.),
+                    wide: preview.code.is_some(),
+                    content: output,
+                };
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .relative()
+                    .group("focus-read-code")
+                    .bg(cx.theme().colors().editor_background)
+                    .child(viewport)
+                    .when_some(preview.code.as_ref(), |body, code| {
+                        body.child(
+                            div()
+                                .absolute()
+                                .top_1()
+                                .right_5()
+                                .visible_on_hover("focus-read-code")
+                                .child(code.copy_button(entry_ix)),
+                        )
+                    })
+                    .into_any_element()
+            })
+        } else {
+            tool_output_display
+        };
         let tool_output_display = if focus_output {
             self.tool_output(
                 entry_ix,
@@ -10504,13 +10777,15 @@ impl ThreadView {
                         )
                     }).child(
                         self.render_collapsible_command(
+                            state.entry(entry_ix).filter(|_| layout == ToolCallLayout::Standalone)
+                                .and_then(|entry| entry.command_scroll()),
                             card_header_id.clone(),
                             true,
                             tool_call.label.clone(),
                             window,
                             cx,
                         )
-                        .bg(self.tool_card_header_bg(cx)),
+                        .bg(if focus { cx.theme().colors().surface_background } else { self.tool_card_header_bg(cx) }),
                     )
                 } else {
                     this.child(
@@ -10519,12 +10794,12 @@ impl ThreadView {
                             .relative()
                             .w_full()
                             .justify_between()
-                            .when(focus_card, |this| {
+                            .when(focus_card || (focus && is_edit), |this| {
                                 this.px_3().h(px(37.)).gap_1()
                                     .when(has_content, |this| this.border_b_1()
                                         .border_color(cx.theme().colors().border.opacity(0.65)))
                             })
-                            .when(use_card_layout && !focus_card, |this| {
+                            .when(use_card_layout && !focus_card && !(focus && is_edit), |this| {
                                 this.p_0p5()
                                     .rounded_t(rems_from_px(5_f32))
                                     .bg(self.tool_card_header_bg(cx))
@@ -10710,7 +10985,7 @@ impl ThreadView {
             .map(|this| {
                 if matches!(layout, ToolCallLayout::Embedded | ToolCallLayout::Floating) {
                     this
-                } else if focus_card {
+                } else if focus_card || (focus && is_edit) {
                     tool_motion::card(this, failed_or_canceled, cx)
                 } else if use_card_layout {
                     this.my_1p5()
@@ -11994,7 +12269,12 @@ impl ThreadView {
                 .into_any_element()
         } else {
             Icon::new(match tool_call.kind() {
-                acp_v2::ToolKind::Read => IconName::ToolSearch,
+                acp_v2::ToolKind::Search
+                    if tool_call.tool_name.as_deref() == Some("web_search") =>
+                {
+                    IconName::WebLookup
+                }
+                acp_v2::ToolKind::Read => IconName::File,
                 acp_v2::ToolKind::Edit => IconName::ToolPencil,
                 acp_v2::ToolKind::Delete => IconName::ToolDeleteFile,
                 acp_v2::ToolKind::Move => IconName::ArrowRightLeft,
@@ -13217,6 +13497,28 @@ impl ThreadView {
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let callout = match self.thread_error.as_ref()? {
+            ThreadError::Other { message, .. } | ThreadError::ProviderRejection { message }
+                if message.contains(crate::message_editor::IMAGE_MODEL_WARNING)
+                    || message.contains("This model rejected the image.") =>
+            {
+                Callout::new()
+                    .severity(Severity::Warning)
+                    .icon(IconName::Image)
+                    .title("Image support required")
+                    .description(message.clone())
+                    .actions_slot(
+                        h_flex()
+                            .gap_1()
+                            .child(self.open_model_selector_button(cx))
+                            .when(
+                                message.contains("This model rejected the image.")
+                                    && self.session_capabilities.read().supports_images()
+                                    && self.thread.read(cx).can_retry(cx),
+                                |row| row.child(self.retry_button(cx)),
+                            ),
+                    )
+                    .dismiss_action(self.dismiss_error_button(cx))
+            }
             ThreadError::Other {
                 message,
                 acp_error_code,
@@ -13484,7 +13786,13 @@ impl ThreadView {
             .style(ButtonStyle::Filled)
             .key_binding(KeyBinding::for_action(&ToggleModelSelector, cx))
             .on_click(cx.listener(|this, _, window, cx| {
-                this.clear_thread_error(cx);
+                if !matches!(
+                    &this.thread_error,
+                    Some(ThreadError::Other { message, .. } | ThreadError::ProviderRejection { message })
+                        if message.contains("This model rejected the image.")
+                ) {
+                    this.clear_thread_error(cx);
+                }
                 window.dispatch_action(ToggleModelSelector.boxed_clone(), cx);
             }))
     }
@@ -14354,7 +14662,11 @@ impl ThreadView {
                 thread.mark_thread_only(cx);
             }
             thread.set_thinking_effort(Some(effort.clone()), cx);
-            thread.save_model_options(cx, move |model| model.effort = Some(effort.clone()));
+            thread.set_thinking_enabled(true, cx);
+            thread.save_model_options(cx, move |model| {
+                model.enable_thinking = true;
+                model.effort = Some(effort.clone());
+            });
         });
     }
 
@@ -14363,41 +14675,21 @@ impl ThreadView {
             return;
         };
 
-        let (effort_levels, current_effort) = {
-            let thread_ref = thread.read(cx);
-            let Some(model) = thread_ref.model() else {
-                return;
-            };
-            let thinking_enabled = thread_ref.thinking_enabled()
-                || !model.supports_disabling_thinking_at_effort(
-                    thread_ref.thinking_effort().map(String::as_str),
-                );
-            if !model.supports_thinking() || !thinking_enabled {
-                return;
-            }
-            let effort_levels = model.supported_effort_levels();
-            if effort_levels.is_empty() {
-                return;
-            }
-            let current_effort = thread_ref.thinking_effort().cloned();
-            (effort_levels, current_effort)
+        let thread = thread.read(cx);
+        let Some(model) = thread.model().filter(|model| model.supports_thinking()) else {
+            return;
         };
-
-        let current_index = current_effort.and_then(|current| {
-            effort_levels
-                .iter()
-                .position(|level| level.value == current)
-        });
-        let next_index = match current_index {
-            Some(index) => (index + 1) % effort_levels.len(),
-            None => 0,
-        };
-        let next_effort = effort_levels[next_index].value.to_string();
-
-        thread.update(cx, |thread, cx| {
-            thread.set_thinking_effort(Some(next_effort.clone()), cx);
-            thread.save_model_options(cx, move |model| model.effort = Some(next_effort.clone()));
-        });
+        let levels = model.supported_effort_levels();
+        let current = thread.thinking_effort().map(String::as_str);
+        let next = levels
+            .iter()
+            .position(|level| Some(level.value.as_ref()) == current)
+            .or_else(|| levels.iter().position(|level| level.is_default))
+            .and_then(|index| levels.get(index + 1))
+            .or_else(|| levels.first());
+        if let Some(next) = next {
+            self.pick_native_agent_thinking_effort(next.value.to_string(), false, cx);
+        }
     }
 }
 
@@ -14440,22 +14732,22 @@ fn thread_notice(content: impl IntoElement, cx: &App) -> AnyElement {
 }
 
 pub(crate) fn focus_accent(light: bool) -> Color {
-    Color::Custom(gpui::rgb(if light { 0x007889 } else { 0x96eeff }).into())
+    Color::Custom(gpui::rgb(if light { 0x007889 } else { 0x9fdcff }).into())
 }
 
 pub(crate) fn focus_surface(surface: Div, light: bool, focused: bool) -> Div {
-    let accent = gpui::Hsla::from(gpui::rgb(if light { 0x008999 } else { 0x45f5e9 }));
+    let accent = gpui::Hsla::from(gpui::rgb(if light { 0x008999 } else { 0x82c6f7 }));
     surface
         .rounded(px(10.))
         .border_1()
-        .bg(gpui::rgba(if light { 0xf8fbffda } else { 0x05182dcc }))
-        .border_color(accent.opacity(if focused { 0.9 } else { 0.62 }))
+        .bg(gpui::rgba(if light { 0xf8fbffda } else { 0x0e1929ed }))
+        .border_color(accent.opacity(if focused { 0.68 } else { 0.24 }))
         .shadow(vec![
             gpui::BoxShadow::new(px(0.), px(10.), gpui::black().opacity(0.26)).blur_radius(px(36.)),
             gpui::BoxShadow::new(
                 px(0.),
                 px(0.),
-                accent.opacity(if focused { 0.32 } else { 0.18 }),
+                accent.opacity(if focused { 0.10 } else { 0.02 }),
             )
             .blur_radius(px(18.)),
         ])
@@ -14594,7 +14886,7 @@ impl Render for ThreadView {
                 if has_messages {
                     this.flex_1()
                         .size_full()
-                        .when(focus, |this| this.flex_grow(1. + progress).min_h_0())
+                        .when(focus, |this| this.flex_grow(1. + progress).min_h_0().overflow_hidden())
                         .child(self.render_entries(cx))
                         .custom_scrollbars(
                             ui::Scrollbars::new(ui::ScrollAxes::Vertical)

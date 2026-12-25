@@ -399,6 +399,7 @@ pub struct TerminalElement {
     cursor_visible: bool,
     interactivity: Interactivity,
     mode: TerminalMode,
+    content_mode: ContentMode,
 }
 
 impl InteractiveElement for TerminalElement {
@@ -418,6 +419,7 @@ impl TerminalElement {
         focused: bool,
         cursor_visible: bool,
         mode: TerminalMode,
+        content_mode: ContentMode,
     ) -> TerminalElement {
         TerminalElement {
             terminal,
@@ -427,6 +429,7 @@ impl TerminalElement {
             focus: focus.clone(),
             cursor_visible,
             mode,
+            content_mode,
             interactivity: Default::default(),
         }
         .track_focus(&focus)
@@ -1055,17 +1058,19 @@ impl TerminalElement {
         if content_mode.is_scrollable() {
             self.interactivity.on_scroll({
                 let terminal_view = self.terminal_view.downgrade();
-                move |e, window, cx| {
+                move |event, _, cx| {
                     terminal_view
                         .update(cx, |terminal_view, cx| {
-                            if matches!(terminal_view.mode, TerminalMode::Standalone)
-                                || terminal_view.focus_handle.is_focused(window)
-                            {
-                                terminal_view.scroll_wheel(e, cx);
-                                cx.notify();
+                            if matches!(terminal_view.mode, TerminalMode::Embedded { .. }) {
+                                let content = terminal_view.terminal.read(cx).last_content();
+                                if content.total_lines <= content.screen_lines {
+                                    return;
+                                }
                             }
+                            terminal_view.scroll_wheel(event, cx);
+                            cx.notify();
                         })
-                        .ok();
+                        .log_err();
                 }
             });
         }
@@ -1091,7 +1096,7 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let height: Length = match self.terminal_view.read(cx).content_mode(window, cx) {
+        let height: Length = match self.content_mode {
             ContentMode::Inline {
                 displayed_lines,
                 total_lines: _,
@@ -1300,14 +1305,14 @@ impl Element for TerminalElement {
 
                 text_style.line_height = px(line_height_px).into();
 
-                let search_matches = self.terminal.read(cx).matches.clone();
-
                 let background_color = theme.colors().terminal_background;
 
                 let mouse_input_mode = self.terminal_view.read(cx).mouse_input_mode();
                 let (hover_tooltip, hover_match) = self.terminal.update(cx, |terminal, cx| {
                     terminal.set_size(dimensions);
                     terminal.sync(mouse_input_mode, window, cx);
+                    // Scroll events are applied by sync. The thumb prepaints next, in this frame.
+                    self.terminal_view.read(cx).scroll_handle.update(terminal);
 
                     if window.modifiers().secondary(cx)
                         && bounds.contains(&window.mouse_position())
@@ -1352,7 +1357,7 @@ impl Element for TerminalElement {
 
                 // searches, highlights to a single range representations
                 let mut relative_highlighted_ranges = Vec::new();
-                for search_match in search_matches {
+                for search_match in self.terminal.read(cx).matches.iter().cloned() {
                     relative_highlighted_ranges.push((search_match, match_color))
                 }
                 if let Some(selection) = selection {
@@ -1361,8 +1366,6 @@ impl Element for TerminalElement {
                 }
 
                 // then have that representation be converted to the appropriate highlight data structure
-
-                let content_mode = self.terminal_view.read(cx).content_mode(window, cx);
 
                 // Calculate the intersection of the terminal's bounds with the current
                 // content mask (the visible viewport after all parent clipping).
@@ -1505,7 +1508,7 @@ impl Element for TerminalElement {
                     display_offset,
                     hyperlink_tooltip,
                     base_text_style: text_style,
-                    content_mode,
+                    content_mode: self.content_mode.clone(),
                 }
             },
         )

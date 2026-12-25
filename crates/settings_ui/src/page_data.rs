@@ -65,6 +65,14 @@ macro_rules! concat_sections {
 pub(crate) fn settings_data(cx: &App) -> Vec<SettingsPage> {
     vec![
         general_page(cx),
+        SettingsPage {
+            title: "System",
+            items: vec![
+                SettingsPageItem::SectionHeader("Agent System Rules"),
+                SettingsPageItem::SystemRules,
+            ]
+            .into_boxed_slice(),
+        },
         appearance_page(),
         keymap_page(),
         editor_page(),
@@ -517,7 +525,7 @@ fn general_page(cx: &App) -> SettingsPage {
             SettingsPageItem::SectionHeader("Auto Update"),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Auto Update",
-                description: "Whether or not to automatically check for updates.",
+                description: "Check for DeepSeek Focus updates automatically. On Windows, the app verifies the installer, checks for unsaved work and restarts to apply the update.",
                 field: Box::new(SettingField {
                     organization_override: None,
                     json_path: Some("auto_update"),
