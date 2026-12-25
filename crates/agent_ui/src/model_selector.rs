@@ -35,7 +35,7 @@ pub fn acp_model_selector(
     let delegate = ModelPickerDelegate::new(selector, focus_handle, window, cx);
     Picker::list(delegate, window, cx)
         .show_scrollbar(true)
-        .initial_width(rems(20.))
+        .initial_width(rems(25.))
 }
 
 enum ModelPickerEntry {
@@ -359,6 +359,7 @@ impl PickerDelegate for ModelPickerDelegate {
                                 .is_latest(model_info.is_latest)
                                 .is_favorite(is_favorite)
                                 .on_toggle_favorite(handle_action_click)
+                                .context_limits(model_info.context_limits)
                                 .cost_info(model_cost)
                         )
                         .into_any_element(),
@@ -520,6 +521,7 @@ mod tests {
                             icon: None,
                             is_latest: false,
                             disabled: None,
+                            context_limits: None,
                             cost: None,
                         })
                         .collect::<Vec<_>>(),
@@ -701,6 +703,7 @@ mod tests {
                     icon: None,
                     is_latest: false,
                     disabled: None,
+                    context_limits: None,
                     cost: None,
                 },
                 AgentModelInfo {
@@ -710,6 +713,7 @@ mod tests {
                     icon: None,
                     is_latest: false,
                     disabled: None,
+                    context_limits: None,
                     cost: None,
                 },
             ];
@@ -720,6 +724,7 @@ mod tests {
                 icon: None,
                 is_latest: false,
                 disabled: None,
+                context_limits: None,
                 cost: None,
             }));
 
@@ -956,6 +961,7 @@ mod tests {
                 icon: None,
                 is_latest: false,
                 disabled: None,
+                context_limits: None,
                 cost: None,
             },
             acp_thread::AgentModelInfo {
@@ -965,6 +971,7 @@ mod tests {
                 icon: None,
                 is_latest: false,
                 disabled: None,
+                context_limits: None,
                 cost: None,
             },
         ]);
@@ -1008,6 +1015,7 @@ mod tests {
                 icon: None,
                 is_latest: false,
                 disabled: None,
+                context_limits: None,
                 cost: None,
             },
             acp_thread::AgentModelInfo {
@@ -1017,6 +1025,7 @@ mod tests {
                 icon: None,
                 is_latest: false,
                 disabled: None,
+                context_limits: None,
                 cost: None,
             },
         ]);

@@ -1,4 +1,5 @@
 pub mod html;
+mod math;
 mod mermaid;
 pub mod parser;
 mod path_range;
@@ -46,9 +47,11 @@ use language::{
     Bias, CharClassifier, Language, LanguageRegistry, OffsetUtf16, ResolvedHighlights, Rope,
 };
 use parser::CodeBlockMetadata;
+#[cfg(test)]
+use parser::parse_markdown_with_options;
 use parser::{
     MarkdownEvent, MarkdownTag, MarkdownTagEnd, ParsedMetadataBlock, parse_links_only,
-    parse_markdown_with_options,
+    parse_markdown,
 };
 use pulldown_cmark::{Alignment, BlockQuoteKind};
 use sum_tree::TreeMap;
@@ -531,7 +534,7 @@ pub struct Markdown {
     fallback_code_block_language: Option<LanguageName>,
     options: MarkdownOptions,
     mermaid_state: MermaidState,
-    _mermaid_theme_subscription: Option<Subscription>,
+    _theme_subscription: Option<Subscription>,
     /// Per-diagram view state (current tab, zoom, scroll position, and pending
     /// debounced re-raster) keyed by source offset. Distinct from
     /// [`MermaidState`], which caches the rendered diagrams themselves keyed by
@@ -553,6 +556,7 @@ pub struct MarkdownOptions {
     pub parse_links_only: bool,
     pub parse_html: bool,
     pub render_mermaid_diagrams: bool,
+    pub render_math: bool,
     pub parse_heading_slugs: bool,
     pub render_metadata_blocks: bool,
     /// Defers parsing until the first [`MarkdownElement`] layout or [`Markdown::ensure_parsed`].
@@ -725,10 +729,20 @@ impl Markdown {
     ) -> Self {
         let focus_handle = cx.focus_handle();
 
-        let theme_subscription = if options.render_mermaid_diagrams {
+        if options.render_math {
+            cx.on_release(|this, cx| this.parsed_markdown.formulas.release(cx))
+                .detach();
+        }
+        let theme_subscription = if options.render_mermaid_diagrams || options.render_math {
             Some(
                 cx.observe_global::<theme::GlobalTheme>(|this: &mut Self, cx| {
                     this.invalidate_mermaid_cache(cx);
+                    if this.options.render_math
+                        && (!this.parsed_markdown.formulas.is_empty()
+                            || this.pending_parse.is_some())
+                    {
+                        this.parse(cx);
+                    }
                 }),
             )
         } else {
@@ -752,7 +766,7 @@ impl Markdown {
             fallback_code_block_language,
             options,
             mermaid_state: MermaidState::default(),
-            _mermaid_theme_subscription: theme_subscription,
+            _theme_subscription: theme_subscription,
             mermaid_views: HashMap::default(),
             copied_code_blocks: HashSet::default(),
             wrapped_code_blocks: HashSet::default(),
@@ -1285,6 +1299,7 @@ impl Markdown {
             self.pending_parse.take();
             self.pending_heading_scroll = None;
             self.pending_autoscroll = None;
+            self.parsed_markdown.formulas.release(cx);
             self.parsed_markdown = Arc::new(ParsedMarkdown {
                 source: self.source.clone(),
                 ..Default::default()
@@ -1309,6 +1324,12 @@ impl Markdown {
         let should_parse_links_only = self.options.parse_links_only;
         let should_parse_html = self.options.parse_html;
         let should_render_mermaid_diagrams = self.options.render_mermaid_diagrams;
+        let math = self.options.render_math.then(|| {
+            (
+                self.parsed_markdown.formulas.clone(),
+                cx.theme().colors().text,
+            )
+        });
         let should_parse_heading_slugs = self.options.parse_heading_slugs;
         let should_parse_metadata_blocks = self.options.render_metadata_blocks;
         let language_registry = self.language_registry.clone();
@@ -1326,6 +1347,7 @@ impl Markdown {
                         html_blocks: BTreeMap::default(),
                         metadata_blocks: BTreeMap::default(),
                         mermaid_diagrams: BTreeMap::default(),
+                        formulas: Default::default(),
                         heading_slugs: HashMap::default(),
                         footnote_definitions: HashMap::default(),
                         link_definition_spans: Arc::default(),
@@ -1336,13 +1358,17 @@ impl Markdown {
                 );
             }
 
-            let parsed = parse_markdown_with_options(
+            let parsed = parse_markdown(
                 &source,
                 should_parse_html,
                 should_parse_heading_slugs,
                 should_parse_metadata_blocks,
+                math.is_some(),
             );
             let events = parsed.events;
+            let formulas = math
+                .map(|(previous, color)| math::Formulas::render(&source, &events, &previous, color))
+                .unwrap_or_default();
             let language_names = parsed.language_names;
             let paths = parsed.language_paths;
             let root_block_starts = parsed.root_block_starts;
@@ -1423,6 +1449,7 @@ impl Markdown {
                 html_blocks,
                 metadata_blocks,
                 mermaid_diagrams,
+                formulas,
                 heading_slugs,
                 footnote_definitions,
                 link_definition_spans: Arc::from(link_definition_spans),
@@ -1437,6 +1464,8 @@ impl Markdown {
             let (parsed, images_by_source_offset) = parsed.await;
 
             this.update(cx, |this, cx| {
+                parsed.formulas.claim(cx);
+                this.parsed_markdown.formulas.release(cx);
                 this.parsed_markdown = Arc::new(parsed);
                 this.images_by_source_offset = images_by_source_offset;
                 if this.active_root_block.is_some_and(|block_index| {
@@ -1580,6 +1609,7 @@ pub struct ParsedMarkdown {
     pub(crate) html_blocks: BTreeMap<usize, html::html_parser::ParsedHtmlBlock>,
     pub(crate) metadata_blocks: BTreeMap<usize, ParsedMetadataBlock>,
     pub(crate) mermaid_diagrams: BTreeMap<usize, ParsedMarkdownMermaidDiagram>,
+    formulas: math::Formulas,
     pub heading_slugs: HashMap<SharedString, usize>,
     pub footnote_definitions: HashMap<SharedString, usize>,
     pub(crate) link_definition_spans: Arc<[Range<usize>]>,
@@ -1661,6 +1691,7 @@ impl ParsedMarkdown {
                     active_link = Some((event_range.clone(), event_range.start));
                 }
                 MarkdownEvent::Text
+                | MarkdownEvent::Math
                 | MarkdownEvent::SubstitutedText(_)
                 | MarkdownEvent::Code
                 | MarkdownEvent::SubstitutedCode(_) => {
@@ -1750,11 +1781,12 @@ pub fn parse_non_rendered_source_ranges(
             ..Default::default()
         }
     } else {
-        let parsed = parse_markdown_with_options(
+        let parsed = parse_markdown(
             source,
             options.parse_html,
             options.parse_heading_slugs,
             options.render_metadata_blocks,
+            options.render_math,
         );
         ParsedMarkdown {
             events: Arc::from(parsed.events),
@@ -3560,6 +3592,18 @@ impl Element for MarkdownElement {
                     MarkdownTagEnd::MetadataBlock(_) => {}
                     _ => log::debug!("unsupported markdown tag end: {:?}", tag),
                 },
+                MarkdownEvent::Math => {
+                    if let Some(formula) = parsed_markdown.formulas.get(range.start) {
+                        formula.push(
+                            &mut builder,
+                            range.clone(),
+                            self.style.prevent_mouse_interaction,
+                            window,
+                        );
+                    } else if let Some(text) = parsed_markdown.source.get(range.clone()) {
+                        builder.push_text(text, range.clone());
+                    }
+                }
                 MarkdownEvent::Text => {
                     let text = &parsed_markdown.source[range.clone()];
                     if let Some(current_code_block_text) = &mut current_code_block_text {
@@ -3759,7 +3803,7 @@ fn collect_image_alt_text(
     for (range, event) in events_from_image_start.iter().skip(1) {
         match event {
             MarkdownEvent::End(MarkdownTagEnd::Image) => break,
-            MarkdownEvent::Text => alt_text.push_str(&source[range.clone()]),
+            MarkdownEvent::Text | MarkdownEvent::Math => alt_text.push_str(&source[range.clone()]),
             _ => {}
         }
     }

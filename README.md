@@ -5,7 +5,7 @@
 
 An independent, agent-first fork of [Zed](https://github.com/zed-industries/zed) for Windows, built with Rust and GPUI. The Agent opens in the center. Select a file to review it on the right without leaving the conversation.
 
-Download [DeepSeek Focus 1.0.1 for Windows x64](https://github.com/NotName1999/DeepSeek-Focus/releases/download/v1.0.1/Setup.exe). If you have the earlier 1.35.0 build, close the app and run Setup once to switch to the 1.0 series. Keep the existing installation directory to retain your settings.
+Download [DeepSeek Focus 1.0.2 for Windows x64](https://github.com/NotName1999/DeepSeek-Focus/releases/download/v1.0.2/Setup.exe). If you have the earlier 1.35.0 build, close the app and run Setup once to switch to the 1.0 series. Keep the existing installation directory to retain your settings.
 
 ![DeepSeek Focus home screen](assets/readme/focus-home.png)
 
@@ -30,6 +30,8 @@ When a newer stable version and its matching GitHub release link are available, 
 - **Discord Rich Presence** — Enabled by default. For eligible local projects it shares the project name, active file name and elapsed time. Private files and restricted workspaces are filtered. To turn sharing off, open **Settings → General → Privacy → Discord Rich Presence** before opening a project.
 - **Permissions** — Open **Permissions** in a trusted native conversation to enable **Full Access**. It approves pending and future requests for enabled tools, including commands outside the sandbox. Explicit deny rules still apply. Access resets on profile change or reload and does not transfer to subagents.
 - **VNCheater sign-in** — If a chat or title request returns HTTP 401, the app checks your account before clearing your sign-in. If your session is active, retry later or select another model. If verification is unavailable, use **Settings > AI > LLM Providers > VNCheater > Refresh**. The app never resends a rejected message during this check.
+- **Math in Agents** — Inline `$...$` and `\(...\)` formulas and display `$$...$$` and `\[...\]` equations render locally. Click a formula to copy its LaTeX. Unsupported expressions remain readable as source.
+- **Model limits** — The model picker shows VNCheater input and output limits separately. Hover over the badge for exact token counts and the maximum context window when available.
 - **Thinking Effort** — Agents shows the levels VNCheater publishes for the selected model. Hover over a level to see its description. Selecting a level enables Thinking. Turning Thinking off keeps the selector visible and omits the effort from requests. Use **Settings > AI > LLM Providers > VNCheater > Refresh** to load changed levels and defaults.
 - **Quota** — With a VNCheater model selected, click **Quota** beside the model picker to check account and model limits.
 - **Images** — Paste, drop or attach an image. If the model cannot read it, select one with image support and send the draft. If the provider rejects an image after submission, select a compatible model and click **Retry**.

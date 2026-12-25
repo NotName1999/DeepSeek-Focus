@@ -88,6 +88,7 @@ try {
         'Apache' = 'LICENSE-APACHE'
         'Video-Skin' = 'assets\video_skin\LICENSE'
         'Themes' = 'assets\themes\LICENSES'
+        'LaTeX-Rust' = 'crates\markdown\latex-notices.txt'
         'Icons' = 'assets\icons\LICENSES'
         'Inter' = 'assets\fonts\inter\LICENSE.txt'
         'IBM-Plex' = 'assets\fonts\ibm-plex-sans\license.txt'

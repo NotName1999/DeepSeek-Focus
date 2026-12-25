@@ -148,6 +148,7 @@ pub struct LanguageModel {
     pub supports_split_token_display: bool,
     /// The model's context-window capacity.
     pub max_token_count: u64,
+    pub max_context_window: Option<u64>,
     /// The input ceiling before reserving output from any shared window.
     /// Equals `max_token_count` unless the model has a separate prompt limit.
     pub max_input_tokens: u64,
@@ -188,7 +189,25 @@ impl LanguageModelToolChoiceSupport {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModelContextLimits {
+    pub input: u64,
+    pub output: u64,
+    pub maximum_window: Option<u64>,
+}
+
 impl LanguageModel {
+    pub fn context_limits(&self) -> Option<ModelContextLimits> {
+        if self.provider_id != VNC_PROVIDER_ID {
+            return None;
+        }
+        Some(ModelContextLimits {
+            input: self.max_input_tokens,
+            output: self.max_output_tokens?,
+            maximum_window: self.max_context_window,
+        })
+    }
+
     /// Creates a model with the given identity and conservative defaults for
     /// every capability. Providers override the capabilities they support
     /// with struct update syntax.
@@ -231,6 +250,7 @@ impl LanguageModel {
             supports_streaming_tools: false,
             supports_split_token_display: false,
             max_token_count,
+            max_context_window: None,
             max_input_tokens: max_token_count,
             max_output_tokens: None,
         }

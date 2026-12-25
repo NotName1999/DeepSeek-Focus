@@ -43,6 +43,7 @@ Source: "{#ReleaseDir}\licenses\GPL.txt"; DestDir: "{app}\licenses"; Flags: igno
 Source: "{#ReleaseDir}\licenses\Apache.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "{#ReleaseDir}\licenses\Video-Skin.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "{#ReleaseDir}\licenses\Themes.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "{#ReleaseDir}\licenses\LaTeX-Rust.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "{#ReleaseDir}\licenses\Icons.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "{#ReleaseDir}\licenses\Inter.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "{#ReleaseDir}\licenses\IBM-Plex.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion

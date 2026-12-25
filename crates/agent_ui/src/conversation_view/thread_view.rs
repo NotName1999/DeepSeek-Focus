@@ -6567,7 +6567,12 @@ impl ThreadView {
             .map(|thread| {
                 let thread = thread.read(cx);
                 (
-                    thread.input_token_capacity().unwrap_or(max_tokens),
+                    thread
+                        .model()
+                        .and_then(|model| model.context_limits())
+                        .map(|limits| limits.input)
+                        .or_else(|| thread.input_token_capacity())
+                        .unwrap_or(max_tokens),
                     thread
                         .model()
                         .and_then(|model| model.max_output_tokens())

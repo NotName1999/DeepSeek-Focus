@@ -546,6 +546,7 @@ impl PickerDelegate for LanguageModelPickerDelegate {
                         .is_focused(selected)
                         .is_latest(model_info.model.is_latest())
                         .is_favorite(is_favorite)
+                        .context_limits(model_info.model.context_limits())
                         .cost_info(model_cost)
                         .on_toggle_favorite(handle_action_click)
                         .into_any_element(),

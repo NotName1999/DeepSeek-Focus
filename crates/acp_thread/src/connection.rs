@@ -814,6 +814,7 @@ pub struct AgentModelInfo {
     pub icon: Option<AgentModelIcon>,
     pub is_latest: bool,
     pub cost: Option<SharedString>,
+    pub context_limits: Option<language_model::ModelContextLimits>,
     pub disabled: Option<DisabledReason>,
 }
 
@@ -1809,6 +1810,7 @@ mod test_support {
                     description: Some("A stub model for visual testing".into()),
                     icon: Some(AgentModelIcon::Named(ui::IconName::ZedAssistant)),
                     is_latest: false,
+                    context_limits: None,
                     cost: None,
                     disabled: None,
                 })),

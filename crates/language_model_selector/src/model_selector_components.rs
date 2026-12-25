@@ -54,6 +54,7 @@ pub struct ModelSelectorListItem {
     disabled: Option<DisabledReason>,
     on_toggle_favorite: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
     cost_info: Option<SharedString>,
+    context_limits: Option<language_model::ModelContextLimits>,
 }
 
 impl ModelSelectorListItem {
@@ -69,6 +70,7 @@ impl ModelSelectorListItem {
             disabled: None,
             on_toggle_favorite: None,
             cost_info: None,
+            context_limits: None,
         }
     }
 
@@ -115,9 +117,25 @@ impl ModelSelectorListItem {
         self
     }
 
+    pub fn context_limits(mut self, limits: Option<language_model::ModelContextLimits>) -> Self {
+        self.context_limits = limits;
+        self
+    }
+
     pub fn cost_info(mut self, cost_info: Option<SharedString>) -> Self {
         self.cost_info = cost_info;
         self
+    }
+}
+
+fn compact_tokens(tokens: u64) -> String {
+    match tokens {
+        0..=999 => tokens.to_string(),
+        1000..=999_999 => format!("{:.0}K", tokens as f64 / 1000.0),
+        _ => {
+            let millions = format!("{:.2}", tokens as f64 / 1_000_000.0);
+            format!("{}M", millions.trim_end_matches('0').trim_end_matches('.'))
+        }
     }
 }
 
@@ -163,6 +181,26 @@ impl RenderOnce for ModelSelectorListItem {
                             .truncate(),
                     )
                     .when(self.is_latest, |parent| parent.child(Chip::new("Latest")))
+                    .when_some(self.context_limits, |row, limits| {
+                        let text = format!(
+                            "{} in · {} out",
+                            compact_tokens(limits.input),
+                            compact_tokens(limits.output)
+                        );
+                        let mut tooltip = format!(
+                            "{} input tokens · {} output tokens",
+                            limits.input, limits.output
+                        );
+                        if let Some(maximum) = limits.maximum_window {
+                            tooltip.push_str(&format!(" · Up to {maximum} context tokens"));
+                        }
+                        row.child(
+                            h_flex()
+                                .flex_none()
+                                .ml_auto()
+                                .child(Chip::new(text).tooltip(Tooltip::text(tooltip))),
+                        )
+                    })
                     .when_some(self.cost_info, |this, cost_info| {
                         let tooltip_text = if cost_info.ends_with('×') {
                             format!("Cost Multiplier: {}", cost_info)

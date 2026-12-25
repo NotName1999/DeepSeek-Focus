@@ -34,7 +34,7 @@ use url::Url;
 const API: &str = "https://vncheater.com/api/ai";
 const IDE_VERSION: &str = match option_env!("RELEASE_VERSION") {
     Some(version) => version,
-    None => "1.0.1",
+    None => "1.0.2",
 };
 const CLIENT_ID: &str = "vncheater-ide";
 const SESSION_ENDED: &str = "Your VNCheater session is no longer valid. Please sign in again.";
@@ -339,31 +339,60 @@ const OUTPUT_KEYS: &[&str] = &[
     "output_token_limit",
 ];
 
+fn input_limit(metadata: &Value) -> Option<u64> {
+    limit(&metadata["context"], &["input_tokens"])
+        .or_else(|| limit(metadata, &["max_input_tokens", "input_token_limit"]))
+}
+
+fn context_limit(metadata: &Value) -> Option<u64> {
+    limit(&metadata["context"], &["window"])
+        .or_else(|| limit(metadata, CONTEXT_KEYS))
+        .or_else(|| input_limit(metadata))
+}
+
+fn output_limit(metadata: &Value) -> Option<u64> {
+    limit(&metadata["context"], &["output_tokens"]).or_else(|| limit(metadata, OUTPUT_KEYS))
+}
+
 fn effort_value(level: &Value) -> Option<&str> {
     level
         .as_str()
         .or_else(|| level["effort"].as_str())
-        .filter(|value| !value.trim().is_empty())
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("ultra"))
 }
 
 fn reasoning_levels(metadata: &Value) -> Option<&[Value]> {
     let sources = [metadata, &metadata["capabilities"]];
-    if sources.iter().any(|source| {
-        ["supports_reasoning", "reasoning", "supports_thinking"]
-            .iter()
-            .any(|key| source[key] == false)
-    }) {
+    if metadata["thinking"]["supported"] == false
+        || sources.iter().any(|source| {
+            ["supports_reasoning", "reasoning", "supports_thinking"]
+                .iter()
+                .any(|key| source[key] == false)
+        })
+    {
         return Some(&[]);
+    }
+    let thinking = &metadata["thinking"];
+    if let Some(levels) = thinking["levels"]
+        .as_array()
+        .or_else(|| thinking["efforts"].as_array())
+    {
+        return Some(levels);
     }
     sources.into_iter().find_map(|source| {
         source["supported_reasoning_levels"]
             .as_array()
             .or_else(|| source["supported_reasoning_efforts"].as_array())
+            .or_else(|| source["reasoning_efforts"].as_array())
             .map(Vec::as_slice)
     })
 }
 
 fn default_effort(metadata: &Value) -> Option<&str> {
+    if let Some(default) = metadata["thinking"].get("default_effort") {
+        return effort_value(default);
+    }
     [metadata, &metadata["capabilities"]]
         .into_iter()
         .find_map(|source| {
@@ -410,13 +439,11 @@ fn effort_levels(metadata: &Value) -> Vec<LanguageModelEffortLevel> {
 impl Model {
     fn parse(id: &str, metadata: &Value) -> Self {
         let known = open_ai::Model::from_id(id).ok();
-        let context = limit(metadata, CONTEXT_KEYS)
+        let context = context_limit(metadata)
             .or_else(|| known.as_ref().map(open_ai::Model::max_token_count))
             .unwrap_or(32_768);
-        let input = limit(metadata, &["max_input_tokens", "input_token_limit"])
-            .unwrap_or(context)
-            .min(context);
-        let output = limit(metadata, OUTPUT_KEYS)
+        let input = input_limit(metadata).unwrap_or(context).min(context);
+        let output = output_limit(metadata)
             .or_else(|| known.as_ref().and_then(open_ai::Model::max_output_tokens))
             .map(|size| size.min(context));
         let capability = |keys: &[&str]| {
@@ -495,6 +522,9 @@ impl Model {
                     none: true,
                 },
                 prompt_compaction_strategy: PromptCompactionStrategy::RebuildPrompt,
+                max_context_window: limit(&metadata["context"], &["max_window"])
+                    .or_else(|| limit(metadata, &["max_context_window"]))
+                    .filter(|maximum| *maximum > context),
                 max_input_tokens: input,
                 max_output_tokens: output,
                 ..LanguageModel::new(
@@ -550,10 +580,12 @@ async fn model_details(
 ) -> Result<Model> {
     let listed_levels = reasoning_levels(&metadata);
     let explicitly_disabled = matches!(listed_levels, Some([]));
-    if (limit(&metadata, CONTEXT_KEYS).is_none()
-        || limit(&metadata, OUTPUT_KEYS).is_none()
+    if (context_limit(&metadata).is_none()
+        || output_limit(&metadata).is_none()
         || listed_levels.is_none()
-        || (!explicitly_disabled && default_effort(&metadata).is_none()))
+        || (!explicitly_disabled
+            && metadata["thinking"].get("default_effort").is_none()
+            && default_effort(&metadata).is_none()))
         && !id
             .split('/')
             .any(|segment| matches!(segment, "" | "." | ".."))
@@ -593,19 +625,28 @@ async fn model_details(
                             metadata.insert(key.clone(), value.clone());
                         }
                     }
-                    if disabled {
-                        metadata.insert("supported_reasoning_levels".into(), json!([]));
-                    } else if let Some(levels) = reasoning_levels(details) {
-                        metadata.insert(
-                            "supported_reasoning_levels".into(),
-                            Value::Array(levels.to_vec()),
-                        );
+                    let levels = if disabled {
+                        Some(&[][..])
+                    } else {
+                        reasoning_levels(details)
+                    };
+                    if let Some(levels) = levels {
+                        if let Some(thinking) =
+                            metadata.get_mut("thinking").and_then(Value::as_object_mut)
+                        {
+                            thinking.insert("levels".into(), json!(levels));
+                        } else {
+                            metadata.insert("supported_reasoning_levels".into(), json!(levels));
+                        }
                     }
                     if let Some(default) = default_effort(details) {
-                        metadata.insert(
-                            "default_reasoning_level".into(),
-                            Value::String(default.to_owned()),
-                        );
+                        if let Some(thinking) =
+                            metadata.get_mut("thinking").and_then(Value::as_object_mut)
+                        {
+                            thinking.insert("default_effort".into(), json!(default));
+                        } else {
+                            metadata.insert("default_reasoning_level".into(), json!(default));
+                        }
                     }
                 }
             }
@@ -2213,13 +2254,67 @@ mod tests {
     }
 
     #[test]
+    fn vnc_nested_context_and_thinking_override_legacy_fields() -> Result<()> {
+        let model = Model::parse(
+            "team/model",
+            &json!({
+                "context_window": 4096, "max_input_tokens": 4096, "max_output_tokens": 512,
+                "context": {"window": 400000, "max_window": 872000, "input_tokens": 272000, "output_tokens": "128000"},
+                "supported_reasoning_levels": ["stale"], "default_reasoning_level": "stale",
+                "thinking": {"supported": true, "levels": [
+                    {"effort": "deep", "label": "Deep", "description": "More time"},
+                    {"effort": "quick"}, {"effort": "ultra"}], "default_effort": "quick"}
+            }),
+        );
+        let info = &model.language_model;
+        assert_eq!(info.max_token_count(), 400000);
+        assert_eq!(info.max_input_tokens(), 272000);
+        assert_eq!(info.max_output_tokens(), Some(128000));
+        assert_eq!(info.max_context_window, Some(872000));
+        assert_eq!(info.supported_effort_levels.len(), 2);
+        let first = info
+            .supported_effort_levels
+            .first()
+            .context("Missing level")?;
+        assert_eq!(first.name.as_ref(), "Deep");
+        assert_eq!(first.description.as_deref(), Some("More time"));
+        for (allowed, selected, expected) in [
+            (true, "deep", Some("deep")),
+            (true, "ultra", Some("quick")),
+            (true, "stale", Some("quick")),
+            (false, "quick", None),
+        ] {
+            let request = model.chat_request(LanguageModelRequest {
+                thinking_allowed: allowed,
+                thinking_effort: Some(selected.into()),
+                max_output_tokens: Some(200000),
+                ..Default::default()
+            })?;
+            assert_eq!(request.reasoning_effort.as_deref(), expected);
+            assert_eq!(request.max_completion_tokens, Some(128000));
+        }
+        for thinking in [
+            json!({"supported":false,"levels":["high"]}),
+            json!({"levels":[]}),
+            json!({"efforts":["ultra"]}),
+        ] {
+            let disabled = Model::parse(
+                "disabled",
+                &json!({"thinking":thinking,"supported_reasoning_levels":["stale"]}),
+            );
+            assert!(!disabled.language_model.supports_thinking);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn vnc_request_uses_metadata_and_preserves_new_efforts() -> Result<()> {
         let config = Model::parse(
             "custom",
             &json!({
                 "limits":{"context_window":64000,"max_input_tokens":60000,"max_output_tokens":4000},
                 "capabilities":{"tools":true, "images":true},
-                "supported_reasoning_levels":["low", {"effort":"medium"}, "ultra"]
+                "supported_reasoning_levels":["low", {"effort":"medium"}, "adaptive-v3", "ultra"]
             }),
         );
         let model = &config.language_model;
@@ -2238,7 +2333,7 @@ mod tests {
         let request = config.chat_request(LanguageModelRequest {
             thread_id: Some("thread-1".into()),
             thinking_allowed: true,
-            thinking_effort: Some("ultra".into()),
+            thinking_effort: Some("adaptive-v3".into()),
             max_output_tokens: Some(99000),
             ..Default::default()
         })?;
@@ -2250,7 +2345,7 @@ mod tests {
                     .stream_options
                     .is_some_and(|options| options.include_usage)
         );
-        assert_eq!(request.reasoning_effort.as_deref(), Some("ultra"));
+        assert_eq!(request.reasoning_effort.as_deref(), Some("adaptive-v3"));
         let plain = Model::parse(
             "plain",
             &json!({"supports_tools":false,"supported_reasoning_levels":[]}),

@@ -147,7 +147,7 @@ fn build_heading_slugs(
                     inside_heading = false;
                 }
             }
-            MarkdownEvent::Text | MarkdownEvent::Code if inside_heading => {
+            MarkdownEvent::Text | MarkdownEvent::Math | MarkdownEvent::Code if inside_heading => {
                 if heading_source_start.is_none() {
                     heading_source_start = Some(range.start);
                 }
@@ -273,11 +273,28 @@ fn yaml_frontmatter_candidate(text: &str) -> Option<&str> {
     None
 }
 
+#[cfg(test)]
 pub(crate) fn parse_markdown_with_options(
     text: &str,
     parse_html: bool,
     parse_heading_slugs: bool,
     parse_metadata_blocks: bool,
+) -> ParsedMarkdownData {
+    parse_markdown(
+        text,
+        parse_html,
+        parse_heading_slugs,
+        parse_metadata_blocks,
+        false,
+    )
+}
+
+pub(crate) fn parse_markdown(
+    text: &str,
+    parse_html: bool,
+    parse_heading_slugs: bool,
+    parse_metadata_blocks: bool,
+    render_math: bool,
 ) -> ParsedMarkdownData {
     let mut state = ParseState::default();
     let mut language_names = HashSet::default();
@@ -311,7 +328,17 @@ pub(crate) fn parse_markdown_with_options(
         }
     }
     let body_start = frontmatter.last().map_or(0, |(_, range)| range.end);
-    let parser = Parser::new_ext(&text[body_start..], PARSE_OPTIONS);
+    let body = &text[body_start..];
+    let mut options = PARSE_OPTIONS;
+    let normalized;
+    let body = if render_math {
+        options.insert(Options::ENABLE_MATH);
+        normalized = crate::math::normalize_delimiters(body);
+        normalized.as_ref()
+    } else {
+        body
+    };
+    let parser = Parser::new_ext(body, options);
     let mut link_definition_spans = parser
         .reference_definitions()
         .iter()
@@ -728,7 +755,9 @@ pub(crate) fn parse_markdown_with_options(
             pulldown_cmark::Event::TaskListMarker(checked) => {
                 state.push_event(range, MarkdownEvent::TaskListMarker(checked))
             }
-            pulldown_cmark::Event::InlineMath(_) | pulldown_cmark::Event::DisplayMath(_) => {}
+            pulldown_cmark::Event::InlineMath(_) | pulldown_cmark::Event::DisplayMath(_) => {
+                state.push_event(range, MarkdownEvent::Math);
+            }
         }
     }
 
@@ -831,6 +860,7 @@ pub enum MarkdownEvent {
     /// Text that differs from the markdown source - typically due to substitution of HTML entities
     /// and smart punctuation.
     SubstitutedText(String),
+    Math,
     /// An inline code node.
     Code,
     /// An inline code node that differs from the markdown source due to escape decoding.
