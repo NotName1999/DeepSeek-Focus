@@ -68,7 +68,8 @@ if ($LiveSearch) {
 $package = Get-Content -LiteralPath (Join-Path $root 'crates\zed\Cargo.toml') -Raw
 if ($package -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw 'Missing application version.' }
 $expected = $Matches[1]
-$version = & $Executable --version
+# The Windows GUI subsystem returns immediately unless PowerShell pipes the output.
+$version = (& $Executable --version | Out-String).Trim()
 if ($LASTEXITCODE -ne 0 -or $version -ne "deepseek $expected") { throw "Unexpected version: $version" }
 Write-Output "PASS  $version"
 
@@ -125,6 +126,10 @@ try {
     if (Select-String -LiteralPath $logFile -Pattern 'panicked at|thread .* panicked|GPU device lost' -Quiet) {
         throw "Detected a panic or GPU failure during startup. See $directory"
     }
+    if (Select-String -LiteralPath $logFile -SimpleMatch 'Auto Update: checking for updates' -Quiet) {
+        throw "The isolated profile disabled automatic checks but a poll started. See $directory"
+    }
+    Write-Output "PASS  Automatic update checks stayed disabled"
     Write-Output "PASS  Rendered the workspace with an isolated profile"
     Write-Output "Logs  $directory"
 } finally {
