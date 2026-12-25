@@ -196,6 +196,8 @@ pub struct AutoUpdater {
     current_version: Version,
     client: Arc<Client>,
     pending_poll: Option<Task<Option<()>>>,
+    #[cfg(windows)]
+    staged_installer: Option<tempfile::TempDir>,
     quit_subscription: Option<gpui::Subscription>,
     update_check_type: UpdateCheckType,
     _wake_subscription: gpui::Subscription,
@@ -485,12 +487,27 @@ impl AutoUpdater {
         // update helper instead of the app, so that it can overwrite the app
         // and then spawn the new binary.
         #[cfg(target_os = "windows")]
-        let quit_subscription = Some(cx.on_app_quit(|_, _| finalize_auto_update_on_quit()));
+        let quit_subscription = Some(cx.on_app_quit(|this, _| {
+            let cancelled = this.staged_installer.take();
+            async move {
+                if let Some(directory) = cancelled
+                    && let Err(error) = smol::unblock(move || directory.close()).await
+                {
+                    log::warn!("Could not remove the cancelled update: {error}");
+                }
+                finalize_auto_update_on_quit().await;
+            }
+        }));
         #[cfg(not(target_os = "windows"))]
         let quit_subscription = None;
 
-        cx.on_app_restart(|this, _| {
+        cx.on_app_restart(|this, _cx| {
             this.quit_subscription.take();
+            // Only hand ownership to the helper once the user has accepted the save prompts.
+            #[cfg(windows)]
+            if let Some(directory) = this.staged_installer.take() {
+                _cx.set_restart_path(directory.keep().join("auto_update_helper.exe"));
+            }
         })
         .detach();
 
@@ -509,6 +526,8 @@ impl AutoUpdater {
             current_version,
             client,
             pending_poll: None,
+            #[cfg(windows)]
+            staged_installer: None,
             quit_subscription,
             update_check_type: UpdateCheckType::Automatic,
             _wake_subscription: wake_subscription,
@@ -1602,6 +1621,55 @@ mod tests {
         let path = path.unwrap();
         assert_eq!(path, tmp_dir.path().join("zed"));
         assert_eq!(std::fs::read_to_string(path).unwrap(), "<fake-zed-update>");
+    }
+
+    #[gpui::test]
+    #[cfg(windows)]
+    async fn focus_restart_transfers_the_staging_directory(cx: &mut TestAppContext) {
+        let parent = tempdir().expect("temporary install");
+        let directory = tempfile::tempdir_in(parent.path()).expect("temporary update");
+        let helper = directory.path().join("auto_update_helper.exe");
+        std::fs::write(&helper, b"placeholder").expect("stage placeholder");
+        let updater = cx.update(|cx| {
+            settings::init(cx);
+            let version = Version::new(1, 0, 0);
+            release_channel::init_test(version.clone(), ReleaseChannel::Stable, cx);
+            let http = FakeHttpClient::create(|_| async { anyhow::bail!("unexpected request") });
+            let client = Client::new(Arc::new(FakeSystemClock::new()), http, cx);
+            cx.new(|cx| AutoUpdater::new(version, client, cx))
+        });
+        updater.update(cx, |updater, _| updater.staged_installer = Some(directory));
+        let restart = cx.expect_restart();
+        cx.update(|cx| cx.restart());
+        let (path, _) = restart.await.expect("restart requested");
+        assert_eq!(path.as_ref(), Some(&helper));
+        assert!(helper.is_file());
+        assert!(updater.read_with(cx, |updater, _| updater.staged_installer.is_none()));
+    }
+
+    #[gpui::test]
+    async fn rejects_incomplete_download(cx: &mut TestAppContext) {
+        cx.background_executor.allow_parking();
+        let client = FakeHttpClient::create(|_| async {
+            Ok(Response::builder()
+                .status(200)
+                .header(http_client::http::header::CONTENT_LENGTH, "100")
+                .body("partial".into())?)
+        });
+        let directory = tempdir().expect("temporary download");
+        let result = download_release(
+            &directory.path().join("Setup.exe"),
+            ReleaseAsset {
+                version: "1.0.0".into(),
+                url: "https://test.example/incomplete".into(),
+            },
+            client,
+            |_| {},
+        )
+        .await;
+        assert!(
+            result.is_err_and(|error| error.to_string().contains("Incomplete update download"))
+        );
     }
 
     #[gpui::test]

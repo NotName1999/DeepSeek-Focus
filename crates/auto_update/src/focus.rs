@@ -107,7 +107,7 @@ pub(super) async fn update(
         },
     )
     .await?;
-    let helper = cx
+    let directory = cx
         .background_spawn({
             let version = version.clone();
             async move {
@@ -118,14 +118,13 @@ pub(super) async fn update(
                 // Setup replaces the helper too, so restart into a private copy outside tools.
                 let helper = staging.join("auto_update_helper.exe");
                 std::fs::copy(root.join("tools/auto_update_helper.exe"), &helper)?;
-                directory.keep();
-                anyhow::Ok(helper)
+                anyhow::Ok(directory)
             }
         })
         .await?;
     this.update(cx, |updater, cx| {
         updater.status = AutoUpdateStatus::Updated { version };
-        cx.set_restart_path(helper);
+        updater.staged_installer = Some(directory);
         cx.notify();
         // Use the normal save/discard flow. A cancelled restart leaves the verified update ready.
         cx.defer(|cx| workspace::reload(cx));

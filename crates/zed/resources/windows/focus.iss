@@ -13,6 +13,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 SetupIconFile=deepseek.ico
 UninstallDisplayIcon={app}\DeepSeek.exe
+Uninstallable=RegisterInstallation
 CreateUninstallRegKey=RegisterInstallation
 VersionInfoVersion={#Version}
 VersionInfoProductName=DeepSeek Focus
@@ -61,6 +62,6 @@ Filename: "{app}\DeepSeek.exe"; Description: "{cm:LaunchProgram,DeepSeek Focus}"
 [Code]
 function RegisterInstallation: Boolean;
 begin
-  { A silent package test must leave the current user's shortcuts and app registration alone. }
+  { The updater uses the uninstaller to distinguish registered installs from isolated tests. }
   Result := not (WizardSilent and (ExpandConstant('{param:REGISTER|1}') = '0'));
 end;

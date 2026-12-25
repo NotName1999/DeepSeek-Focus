@@ -13,12 +13,14 @@ pub fn available_release(body: &[u8], installed: &Version) -> Result<Option<(Ver
     let response: serde_json::Value = serde_json::from_slice(body)?;
     ensure!(response["ok"] == true, "Version service returned an error");
     let policy = &response["client_version"];
-    let latest = policy["latest_version"].as_str().unwrap_or_default();
+    let latest = policy["latest_version"]
+        .as_str()
+        .context("Missing or invalid latest IDE version")?;
+    let allowed = policy["is_allowed"]
+        .as_bool()
+        .context("Missing or invalid IDE version policy")?;
     if latest.is_empty() {
-        ensure!(
-            policy["is_allowed"] != false,
-            "A required release is missing its version"
-        );
+        ensure!(allowed, "A required release is missing its version");
         return Ok(None);
     }
     let version = Version::parse(latest)?;
@@ -28,7 +30,7 @@ pub fn available_release(body: &[u8], installed: &Version) -> Result<Option<(Ver
     );
     if !version.cmp_precedence(installed).is_gt() {
         ensure!(
-            policy["is_allowed"] != false,
+            allowed,
             "This version is blocked and no newer release is available"
         );
         return Ok(None);

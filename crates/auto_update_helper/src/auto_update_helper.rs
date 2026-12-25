@@ -37,7 +37,7 @@ mod windows_impl {
         path::Path,
     };
 
-    use crate::{appx, dialog};
+    use crate::{appx, dialog, updater};
     use anyhow::{Context as _, Result, ensure};
 
     #[derive(Debug, PartialEq, Eq)]
