@@ -149,6 +149,7 @@ pub struct LanguageModel {
     /// The model's context-window capacity.
     pub max_token_count: u64,
     pub max_context_window: Option<u64>,
+    pub context_presets: Option<ModelContextPresets>,
     /// The input ceiling before reserving output from any shared window.
     /// Equals `max_token_count` unless the model has a separate prompt limit.
     pub max_input_tokens: u64,
@@ -187,6 +188,25 @@ impl LanguageModelToolChoiceSupport {
             LanguageModelToolChoice::None => self.none,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContextMode {
+    Default,
+    Max,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModelContextPreset {
+    pub input: u64,
+    pub output: u64,
+    pub total: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModelContextPresets {
+    pub default: ModelContextPreset,
+    pub maximum: ModelContextPreset,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -251,6 +271,7 @@ impl LanguageModel {
             supports_split_token_display: false,
             max_token_count,
             max_context_window: None,
+            context_presets: None,
             max_input_tokens: max_token_count,
             max_output_tokens: None,
         }
@@ -527,6 +548,7 @@ pub trait LanguageModelProvider: LanguageModelClient {
     fn is_authenticated(&self, cx: &App) -> bool;
     fn authenticate(&self, cx: &mut App) -> Task<Result<(), AuthenticateError>>;
     fn refresh_models(&self, _cx: &mut App) {}
+    fn set_context_mode(&self, _model: &LanguageModelId, _mode: ContextMode, _cx: &mut App) {}
     fn quota_view(&self, _model: &LanguageModelId, _cx: &mut App) -> Option<gpui::AnyView> {
         None
     }

@@ -3594,11 +3594,17 @@ impl Element for MarkdownElement {
                 },
                 MarkdownEvent::Math => {
                     if let Some(formula) = parsed_markdown.formulas.get(range.start) {
-                        formula.push(
-                            &mut builder,
-                            range.clone(),
-                            self.style.prevent_mouse_interaction,
-                            window,
+                        window.with_element_namespace(
+                            ("formula", self.markdown.entity_id()),
+                            |window| {
+                                formula.push(
+                                    &mut builder,
+                                    range.clone(),
+                                    self.style.prevent_mouse_interaction,
+                                    window,
+                                    cx,
+                                );
+                            },
                         );
                     } else if let Some(text) = parsed_markdown.source.get(range.clone()) {
                         builder.push_text(text, range.clone());
@@ -5704,6 +5710,46 @@ mod tests {
                 assert!(!markdown.has_pending_render());
             });
         }
+    }
+
+    #[gpui::test]
+    fn test_math_layout_preserves_source_anchors_in_narrow_chat(cx: &mut TestAppContext) {
+        ensure_theme_initialized(cx);
+        let source = "Before $x$\n\n$$\n\\sum_{i=1}^{n} i = 1 + 2 + 3 + \\cdots + n = \\frac{n(n+1)}{2}\n$$\n\nAfter";
+        let markdown = cx.new(|cx| {
+            Markdown::new_with_options(
+                source.into(),
+                None,
+                None,
+                MarkdownOptions {
+                    render_math: true,
+                    ..Default::default()
+                },
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        let rendered = render_markdown_entity_in_view(
+            markdown,
+            MarkdownStyle::default(),
+            None,
+            Some(px(180.)),
+            cx,
+        );
+        assert_eq!(
+            rendered
+                .lines
+                .iter()
+                .filter(|line| line.is_source_anchor)
+                .count(),
+            2
+        );
+        assert!(
+            rendered
+                .lines
+                .iter()
+                .any(|line| line.layout.text().contains("After"))
+        );
     }
 
     #[gpui::test]

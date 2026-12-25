@@ -11,6 +11,24 @@ pub(super) fn installed() -> bool {
             .unwrap_or(false)
 }
 
+impl AutoUpdater {
+    pub fn restart_pending(&self) -> bool {
+        self.staged_installer.is_some()
+            && matches!(self.status, AutoUpdateStatus::Installing { .. })
+    }
+
+    pub fn postpone_restart(&mut self, cx: &mut Context<Self>) {
+        if self.staged_installer.is_some()
+            && let AutoUpdateStatus::Installing { version } = &self.status
+        {
+            self.status = AutoUpdateStatus::Updated {
+                version: version.clone(),
+            };
+            cx.notify();
+        }
+    }
+}
+
 async fn fetch_small(
     client: &HttpClientWithUrl,
     request: http_client::Request<AsyncBody>,
@@ -50,7 +68,19 @@ pub(super) async fn update(
         .timeout(Duration::from_secs(30))
         .body(AsyncBody::default())?;
     let body = fetch_small(&client, policy, 256 * 1024).await?;
-    let Some((version, url)) = available_release(&body, &current)? else {
+    let release = match available_release(&body, &current) {
+        Ok(release) => release,
+        Err(error) => {
+            this.update(cx, |updater, cx| {
+                updater.status = AutoUpdateStatus::Errored {
+                    error: Arc::new(error),
+                };
+                cx.notify();
+            });
+            return Ok(());
+        }
+    };
+    let Some((version, url)) = release else {
         log::info!("DeepSeek Focus {current} is up to date");
         this.update(cx, |updater, cx| {
             updater.status = AutoUpdateStatus::Idle;
@@ -107,6 +137,12 @@ pub(super) async fn update(
         },
     )
     .await?;
+    this.update(cx, |updater, cx| {
+        updater.status = AutoUpdateStatus::Installing {
+            version: version.clone(),
+        };
+        cx.notify();
+    });
     let directory = cx
         .background_spawn({
             let version = version.clone();
@@ -123,8 +159,20 @@ pub(super) async fn update(
         })
         .await?;
     this.update(cx, |updater, cx| {
-        updater.status = AutoUpdateStatus::Updated { version };
         updater.staged_installer = Some(directory);
+        if updater.update_check_type == UpdateCheckType::Automatic
+            && !AutoUpdateSetting::get_global(cx).0
+        {
+            updater.postpone_restart(cx);
+        }
+        cx.notify();
+    });
+    cx.background_executor().timer(Duration::from_secs(6)).await;
+    this.update(cx, |updater, cx| {
+        if !updater.restart_pending() {
+            return;
+        }
+        updater.status = AutoUpdateStatus::Updated { version };
         cx.notify();
         // Use the normal save/discard flow. A cancelled restart leaves the verified update ready.
         cx.defer(|cx| workspace::reload(cx));

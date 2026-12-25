@@ -4837,6 +4837,75 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn vnc_context_picker_updates_the_active_thread_capacity(cx: &mut TestAppContext) {
+        use language_model::{LanguageModelProvider as _, LanguageModelRegistry};
+        use language_models::provider::vnc::VncProvider;
+
+        let (conversation, thread, _, cx) = setup_native_thread(cx).await;
+        cx.simulate_resize(size(px(980.), px(800.)));
+        let editor = message_editor(&conversation, cx);
+        add_to_workspace_with_size(conversation, true, cx);
+        let http = http_client::FakeHttpClient::create(|request| async move {
+            let body = match request.uri().path() {
+                "/api/ai/oauth/me" => json!({"user":{"username":"member"}}),
+                "/api/ai/v1/models" => json!({"data":[{
+                    "id":"context-test",
+                    "context":{"window":272000,"default_input_tokens":272000,
+                        "max_input_tokens":872000,"max_output_tokens":128000,"max_total_tokens":1000000},
+                    "thinking":{"levels":[]}
+                }]}),
+                _ => anyhow::bail!("Unexpected request"),
+            };
+            Ok(http_client::Response::builder().body(body.to_string().into())?)
+        });
+        let provider = cx.update(|_, cx| {
+            let provider = Arc::new(VncProvider::test(http, cx));
+            LanguageModelRegistry::global(cx).update(cx, |registry, cx| {
+                registry.register_provider(provider.clone(), cx);
+            });
+            provider
+        });
+        cx.run_until_parked();
+        thread.update(cx, |thread, cx| {
+            thread.set_model(provider.default_model(cx).expect("catalog model"), cx);
+        });
+        cx.focus(&editor);
+        cx.run_until_parked();
+        assert_eq!(
+            thread.read_with(cx, |thread, _| thread.input_token_capacity()),
+            Some(272000)
+        );
+        for (entry, input, total) in [
+            (
+                "MENU_ITEM-Max  ·  872k in  ·  128k out  ·  1M total",
+                872000,
+                1000000,
+            ),
+            (
+                "MENU_ITEM-Default  ·  272k in  ·  128k out  ·  400k total",
+                272000,
+                400000,
+            ),
+        ] {
+            let trigger = cx
+                .debug_bounds("thread-context-mode")
+                .expect("context picker");
+            cx.simulate_mouse_move(trigger.center(), None, gpui::Modifiers::default());
+            cx.simulate_click(trigger.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+            let item = cx.debug_bounds(entry).expect(entry);
+            cx.simulate_click(item.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+            thread.read_with(cx, |thread, _| {
+                assert_eq!(thread.input_token_capacity(), Some(input));
+                let model = thread.model().expect("active model");
+                assert_eq!(model.max_token_count(), total);
+                assert_eq!(model.context_limits().expect("meter").input, input);
+            });
+        }
+    }
+
+    #[gpui::test]
     async fn vnc_unlimited_quota_shows_selected_model_and_account_spending(
         cx: &mut TestAppContext,
     ) {
@@ -4891,6 +4960,7 @@ pub(crate) mod tests {
         cx.focus(&editor);
         cx.run_until_parked();
         let initial_checks = checks.load(Ordering::SeqCst);
+        assert!(cx.debug_bounds("thread-context-mode").is_none());
         let button = cx.debug_bounds("thread-quota").expect("quota button");
         cx.simulate_mouse_move(button.center(), None, gpui::Modifiers::default());
         cx.simulate_click(button.center(), gpui::Modifiers::default());

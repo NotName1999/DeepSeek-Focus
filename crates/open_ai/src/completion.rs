@@ -89,15 +89,25 @@ pub fn into_open_ai(
     let service_tier = service_tier_for(request.speed);
 
     let mut messages = Vec::new();
-    let mut current_reasoning: Option<String> = None;
     for message in request.messages {
         let reasoning_details = interleaved_reasoning
             .then(|| message.reasoning_details.clone())
             .flatten();
+        // Thinking can arrive between text and tool calls, or after both. Keep
+        // the whole turn together without borrowing reasoning from a previous turn.
+        let mut turn = Vec::new();
+        let mut reasoning = String::new();
+        let output = if interleaved_reasoning && message.role == Role::Assistant {
+            &mut turn
+        } else {
+            &mut messages
+        };
         for content in message.content {
             match content {
-                MessageContent::Thinking { text, .. } if interleaved_reasoning => {
-                    current_reasoning.get_or_insert_default().push_str(&text);
+                MessageContent::Thinking { text, .. }
+                    if interleaved_reasoning && message.role == Role::Assistant =>
+                {
+                    reasoning.push_str(&text);
                 }
                 MessageContent::Text(text) => {
                     let should_add = if message.role == Role::User {
@@ -111,18 +121,9 @@ pub fn into_open_ai(
                         add_message_content_part(
                             MessagePart::Text { text },
                             message.role,
-                            &mut messages,
+                            output,
                             reasoning_details.clone(),
                         );
-                        if let Some(reasoning) = current_reasoning.take() {
-                            if let Some(crate::RequestMessage::Assistant {
-                                reasoning_content,
-                                ..
-                            }) = messages.last_mut()
-                            {
-                                *reasoning_content = Some(reasoning);
-                            }
-                        }
                     }
                 }
                 // Without interleaved reasoning there is no field to replay thinking in.
@@ -141,7 +142,7 @@ pub fn into_open_ai(
                             },
                         },
                         message.role,
-                        &mut messages,
+                        output,
                         reasoning_details.clone(),
                     );
                 }
@@ -157,7 +158,7 @@ pub fn into_open_ai(
                         content: ToolCallContent::Function {
                             function: FunctionContent {
                                 name: tool_use.name.to_string(),
-                                arguments: serde_json::to_string(input).unwrap_or_default(),
+                                arguments: serde_json::to_string(input)?,
                                 thought_signature: interleaved_reasoning
                                     .then(|| tool_use.thought_signature.clone())
                                     .flatten(),
@@ -169,15 +170,15 @@ pub fn into_open_ai(
                         tool_calls,
                         reasoning_details: existing_reasoning_details,
                         ..
-                    }) = messages.last_mut()
+                    }) = output.last_mut()
                         && existing_reasoning_details == &reasoning_details
                     {
                         tool_calls.push(tool_call);
                     } else {
-                        messages.push(crate::RequestMessage::Assistant {
+                        output.push(crate::RequestMessage::Assistant {
                             content: None,
                             tool_calls: vec![tool_call],
-                            reasoning_content: current_reasoning.take(),
+                            reasoning_content: None,
                             reasoning_details: reasoning_details.clone(),
                         });
                     }
@@ -199,13 +200,21 @@ pub fn into_open_ai(
                         })
                         .collect();
 
-                    messages.push(crate::RequestMessage::Tool {
+                    output.push(crate::RequestMessage::Tool {
                         content: content.into(),
                         tool_call_id: tool_result.tool_use_id.to_string(),
                     });
                 }
             }
         }
+        if !reasoning.is_empty()
+            && let Some(crate::RequestMessage::Assistant {
+                reasoning_content, ..
+            }) = turn.first_mut()
+        {
+            *reasoning_content = Some(reasoning);
+        }
+        messages.append(&mut turn);
     }
 
     Ok(crate::Request {
@@ -855,12 +864,14 @@ fn add_message_content_part(
         (
             Role::Assistant,
             Some(crate::RequestMessage::Assistant {
-                content: Some(content),
+                content,
                 reasoning_details: existing_reasoning_details,
                 ..
             }),
         ) if existing_reasoning_details == &reasoning_details => {
-            content.push_part(new_part);
+            content
+                .get_or_insert_with(crate::MessageContent::empty)
+                .push_part(new_part);
         }
         _ => {
             messages.push(match role {

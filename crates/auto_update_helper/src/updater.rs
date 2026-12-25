@@ -267,7 +267,7 @@ pub(crate) fn run_focus_setup(
         .current_dir(staging)
         .args([
             "/SP-",
-            "/VERYSILENT",
+            "/SILENT",
             "/SUPPRESSMSGBOXES",
             "/NORESTART",
             "/NOCLOSEAPPLICATIONS",

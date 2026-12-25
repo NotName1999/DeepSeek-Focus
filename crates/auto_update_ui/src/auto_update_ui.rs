@@ -33,6 +33,10 @@ actions!(
 );
 
 pub fn init(cx: &mut App) {
+    #[cfg(windows)]
+    if let Some(updater) = AutoUpdater::get(cx) {
+        UpdateProgress::observe(&updater, cx);
+    }
     notify_if_app_was_updated(cx);
     cx.observe_new(|workspace: &mut Workspace, _window, cx| {
         workspace.register_action(|workspace, _: &ViewReleaseNotesLocally, window, cx| {
@@ -49,6 +53,177 @@ pub fn init(cx: &mut App) {
         }
     })
     .detach();
+}
+
+#[cfg(windows)]
+struct UpdateProgress {
+    focus_handle: FocusHandle,
+    updater: Entity<AutoUpdater>,
+}
+
+#[cfg(windows)]
+impl UpdateProgress {
+    fn observe(updater: &Entity<AutoUpdater>, cx: &mut App) {
+        use auto_update::AutoUpdateStatus;
+        let mut shown = false;
+        cx.observe(updater, move |updater, cx| {
+            let visible = !matches!(
+                updater.read(cx).status(),
+                AutoUpdateStatus::Idle | AutoUpdateStatus::Checking
+            );
+            if shown == visible {
+                return;
+            }
+            shown = visible;
+            let id = NotificationId::unique::<Self>();
+            if !visible {
+                workspace::notifications::dismiss_app_notification(&id, cx);
+                return;
+            }
+            show_app_notification(id, cx, move |cx| {
+                cx.new(|cx: &mut Context<Self>| {
+                    cx.observe(&updater, |_, _, cx| cx.notify()).detach();
+                    Self {
+                        focus_handle: cx.focus_handle(),
+                        updater: updater.clone(),
+                    }
+                })
+            });
+        })
+        .detach();
+    }
+}
+
+#[cfg(windows)]
+impl Focusable for UpdateProgress {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+#[cfg(windows)]
+impl EventEmitter<DismissEvent> for UpdateProgress {}
+#[cfg(windows)]
+impl EventEmitter<SuppressEvent> for UpdateProgress {}
+#[cfg(windows)]
+impl Notification for UpdateProgress {}
+
+#[cfg(windows)]
+impl Render for UpdateProgress {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use auto_update::{AutoUpdateStatus, UpdateCheckType};
+        let updater = self.updater.read(cx);
+        let status = updater.status();
+        let pending = updater.restart_pending();
+        let failed = matches!(status, AutoUpdateStatus::Errored { .. });
+        let ready = status.is_updated();
+        let (title, detail, progress) = match status {
+            AutoUpdateStatus::Downloading { version, progress } => (
+                format!("Downloading DeepSeek Focus {version}"),
+                "Setup will open automatically after verification. You can keep working."
+                    .to_owned(),
+                progress,
+            ),
+            AutoUpdateStatus::Installing { version } if pending => (
+                format!("DeepSeek Focus {version} is ready"),
+                "Restarting shortly. Setup will show installation progress and reopen the app."
+                    .to_owned(),
+                None,
+            ),
+            AutoUpdateStatus::Installing { version } => (
+                format!("Verifying DeepSeek Focus {version}"),
+                "Checking the installer signature and preparing Setup…".to_owned(),
+                None,
+            ),
+            AutoUpdateStatus::Updated { version } => (
+                format!("Install DeepSeek Focus {version}"),
+                "The download is verified. Restart to finish installing this update.".to_owned(),
+                None,
+            ),
+            AutoUpdateStatus::Errored { error } => {
+                ("Update failed".to_owned(), error.to_string(), None)
+            }
+            AutoUpdateStatus::Idle | AutoUpdateStatus::Checking => {
+                return gpui::Empty.into_any_element();
+            }
+        };
+        v_flex()
+            .id("focus-update-progress")
+            .occlude()
+            .self_end()
+            .w(rems_from_px(384_f32))
+            .max_w((window.viewport_size().width - window.rem_size() * 1.5).max(px(0.)))
+            .elevation_3(cx)
+            .p_3()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Icon::new(if failed {
+                            IconName::Warning
+                        } else {
+                            IconName::Download
+                        })
+                        .color(if failed {
+                            Color::Error
+                        } else {
+                            Color::Accent
+                        }),
+                    )
+                    .child(div().flex_1().child(Label::new(title)))
+                    .when_some(progress, |row, fraction| {
+                        row.child(
+                            Label::new(format!("{:.0}%", (fraction * 100.).floor()))
+                                .color(Color::Accent),
+                        )
+                    })
+                    .when(failed || ready, |row| {
+                        row.child(
+                            IconButton::new("hide-update", IconName::Close)
+                                .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent))),
+                        )
+                    }),
+            )
+            .when_some(progress, |column, fraction| {
+                column.child(ui::ProgressBar::new("setup-download", fraction, 1., cx))
+            })
+            .child(
+                Label::new(detail)
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
+            .when(pending, |column| {
+                column.child(
+                    Button::new("postpone-update", "Restart Later")
+                        .full_width()
+                        .style(ButtonStyle::OutlinedGhost)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.updater
+                                .update(cx, |updater, cx| updater.postpone_restart(cx))
+                        })),
+                )
+            })
+            .when(failed || ready, |column| {
+                column.child(
+                    Button::new(
+                        "resume-update",
+                        if failed {
+                            "Retry"
+                        } else {
+                            "Restart and Install"
+                        },
+                    )
+                    .full_width()
+                    .style(ButtonStyle::Tinted(ui::TintColor::Accent))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.updater
+                            .update(cx, |updater, cx| updater.poll(UpdateCheckType::Manual, cx))
+                    })),
+                )
+            })
+            .into_any_element()
+    }
 }
 
 #[derive(Deserialize)]

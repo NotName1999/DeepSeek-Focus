@@ -38,7 +38,7 @@ use gpui::TaskExt;
 use heapless::Vec as ArrayVec;
 use itertools::Itertools;
 use language_model::{
-    FastModeConfirmation, LanguageModel, LanguageModelEffortLevel, LanguageModelId,
+    ContextMode, FastModeConfirmation, LanguageModel, LanguageModelEffortLevel, LanguageModelId,
     LanguageModelProvider, LanguageModelProviderId, LanguageModelRegistry, Speed,
 };
 use notifications::status_toast::StatusToast;
@@ -5819,6 +5819,72 @@ impl ThreadView {
         ))
     }
 
+    fn render_context_mode(&self, cx: &App) -> Option<impl IntoElement + use<>> {
+        let thread = self.as_native_thread(cx)?;
+        let model = thread.read(cx).model()?;
+        let presets = model.context_presets?;
+        let provider = LanguageModelRegistry::read_global(cx).provider(&model.provider_id)?;
+        let model_id = model.id.clone();
+        let (label, active) = if model.max_input_tokens == presets.maximum.input {
+            ("Max", presets.maximum)
+        } else {
+            ("Default", presets.default)
+        };
+        let tooltip = format!(
+            "Context for {} · {} input · {} output · {} total tokens",
+            model.name.0, active.input, active.output, active.total
+        );
+        Some(
+            h_flex()
+                .flex_none()
+                .debug_selector(|| "thread-context-mode".into())
+                .child(
+                    PopoverMenu::new("model-context")
+                        .trigger_with_tooltip(
+                            Button::new(
+                                "context-mode",
+                                format!("{label} {}", crate::humanize_token_count(active.input)),
+                            )
+                            .label_size(LabelSize::Small)
+                            .end_icon(
+                                Icon::new(IconName::ChevronDown)
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Muted),
+                            ),
+                            Tooltip::text(tooltip),
+                        )
+                        .anchor(gpui::Anchor::BottomRight)
+                        .offset(gpui::point(px(0.), px(-5.)))
+                        .menu(move |window, cx| {
+                            Some(ContextMenu::build(window, cx, |mut menu, _, _| {
+                                menu = menu.header("Context for this model");
+                                for (mode, title, preset) in [
+                                    (ContextMode::Default, "Default", presets.default),
+                                    (ContextMode::Max, "Max", presets.maximum),
+                                ] {
+                                    let provider = provider.clone();
+                                    let model_id = model_id.clone();
+                                    let label = format!(
+                                        "{title}  ·  {} in  ·  {} out  ·  {} total",
+                                        crate::humanize_token_count(preset.input),
+                                        crate::humanize_token_count(preset.output),
+                                        crate::humanize_token_count(preset.total),
+                                    );
+                                    menu.push_item(
+                                        ContextMenuEntry::new(label)
+                                            .toggleable(IconPosition::End, active == preset)
+                                            .handler(move |_, cx| {
+                                                provider.set_context_mode(&model_id, mode, cx)
+                                            }),
+                                    );
+                                }
+                                menu
+                            }))
+                        }),
+                ),
+        )
+    }
+
     fn render_quota(&self, cx: &App) -> Option<impl IntoElement + use<>> {
         let thread = self.as_native_thread(cx)?;
         let model = thread.read(cx).model()?;
@@ -6077,6 +6143,7 @@ impl ThreadView {
                                     .when(!video_skin, |this| {
                                         this.children(self.mode_selector.clone())
                                     })
+                                    .children(self.render_context_mode(cx))
                                     .children(self.render_quota(cx))
                                     .children(self.model_selector.clone()),
                             })

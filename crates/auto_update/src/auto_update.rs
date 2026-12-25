@@ -279,6 +279,25 @@ struct GlobalAutoUpdate(Option<Entity<AutoUpdater>>);
 
 impl Global for GlobalAutoUpdate {}
 
+#[cfg(windows)]
+fn register_update_check(cx: &mut App) {
+    let enabled = AutoUpdateSetting::get_global(cx).0;
+    if enabled == cx.has_global::<release_channel::RequestUpdateCheck>() {
+        return;
+    }
+    if enabled {
+        cx.set_global(release_channel::RequestUpdateCheck(|cx| {
+            if let Some(updater) = AutoUpdater::get(cx) {
+                updater.update(cx, |updater, cx| {
+                    updater.poll(UpdateCheckType::Automatic, cx)
+                });
+            }
+        }));
+    } else {
+        cx.remove_global::<release_channel::RequestUpdateCheck>();
+    }
+}
+
 pub fn init(client: Arc<Client>, cx: &mut App) {
     cx.observe_new(|workspace: &mut Workspace, _window, _cx| {
         workspace.register_action(|_, action, window, cx| check(action, window, cx));
@@ -303,20 +322,14 @@ pub fn init(client: Arc<Client>, cx: &mut App) {
             && poll_for_updates
         {
             #[cfg(windows)]
-            cx.set_global(release_channel::RequestUpdateCheck(|cx| {
-                if AutoUpdateSetting::get_global(cx).0
-                    && let Some(updater) = AutoUpdater::get(cx)
-                {
-                    updater.update(cx, |updater, cx| {
-                        updater.poll(UpdateCheckType::Automatic, cx)
-                    });
-                }
-            }));
+            register_update_check(cx);
             let mut update_subscription = AutoUpdateSetting::get_global(cx)
                 .0
                 .then(|| updater.start_polling(cx));
 
             cx.observe_global::<SettingsStore>(move |updater: &mut AutoUpdater, cx| {
+                #[cfg(windows)]
+                register_update_check(cx);
                 if AutoUpdateSetting::get_global(cx).0 {
                     if update_subscription.is_none() {
                         update_subscription = Some(updater.start_polling(cx))
@@ -332,6 +345,10 @@ pub fn init(client: Arc<Client>, cx: &mut App) {
                         updater.pending_poll.take();
                         updater.status = AutoUpdateStatus::Idle;
                         cx.notify();
+                    }
+                    #[cfg(windows)]
+                    if updater.update_check_type == UpdateCheckType::Automatic {
+                        updater.postpone_restart(cx);
                     }
                 }
             })
@@ -1639,7 +1656,19 @@ mod tests {
             let client = Client::new(Arc::new(FakeSystemClock::new()), http, cx);
             cx.new(|cx| AutoUpdater::new(version, client, cx))
         });
-        updater.update(cx, |updater, _| updater.staged_installer = Some(directory));
+        updater.update(cx, |updater, cx| {
+            updater.status = AutoUpdateStatus::Installing {
+                version: Version::new(1, 0, 1),
+            };
+            assert!(!updater.restart_pending());
+            updater.staged_installer = Some(directory);
+            assert!(updater.restart_pending());
+            updater.postpone_restart(cx);
+            assert!(!updater.restart_pending());
+            assert!(updater.status().is_updated());
+            updater.poll(UpdateCheckType::Automatic, cx);
+            assert!(updater.pending_poll.is_none());
+        });
         let restart = cx.expect_restart();
         cx.update(|cx| cx.restart());
         let (path, _) = restart.await.expect("restart requested");

@@ -5,7 +5,7 @@
 
 An independent, agent-first fork of [Zed](https://github.com/zed-industries/zed) for Windows, built with Rust and GPUI. The Agent opens in the center. Select a file to review it on the right without leaving the conversation.
 
-Download [DeepSeek Focus 1.0.2 for Windows x64](https://github.com/NotName1999/DeepSeek-Focus/releases/download/v1.0.2/Setup.exe). If you have the earlier 1.35.0 build, close the app and run Setup once to switch to the 1.0 series. Keep the existing installation directory to retain your settings.
+Download [DeepSeek Focus 1.0.3 for Windows x64](https://github.com/NotName1999/DeepSeek-Focus/releases/download/v1.0.3/Setup.exe). If you have the earlier 1.35.0 build, close the app and run Setup once to switch to the 1.0 series. Keep the existing installation directory to retain your settings.
 
 ![DeepSeek Focus home screen](assets/readme/focus-home.png)
 
@@ -21,7 +21,7 @@ The Windows release uses its own profile in `%APPDATA%\DeepSeek Focus` and `%LOC
 
 With **Auto Update** enabled, installed builds check the public VNCheater client-info endpoint at startup, hourly and when VNCheater requires a newer IDE. The check sends the IDE version and client ID without an account token. You can also use **Check for Updates**.
 
-When a newer stable version and its matching GitHub release link are available, the app downloads Setup and verifies a detached signature. The normal restart flow handles unsaved files. Cancelling the restart leaves the update ready. After the app exits, a helper verifies Setup again, installs over the existing directory without rebooting Windows and reopens the app.
+When a newer stable version and its matching GitHub release link are available, the app shows download and signature verification progress. Choose **Restart Later** to postpone installation. The normal restart flow handles unsaved files. After the app exits, a helper verifies Setup again, shows installation progress and reopens the app.
 
 ## Workspace
 
@@ -29,9 +29,10 @@ When a newer stable version and its matching GitHub release link are available, 
 - **Appearance** — Use the image button to pick a still image or video and adjust opacity. Click during the intro or press Escape to skip it. Reduced motion disables automatic playback.
 - **Discord Rich Presence** — Enabled by default. For eligible local projects it shares the project name, active file name and elapsed time. Private files and restricted workspaces are filtered. To turn sharing off, open **Settings → General → Privacy → Discord Rich Presence** before opening a project.
 - **Permissions** — Open **Permissions** in a trusted native conversation to enable **Full Access**. It approves pending and future requests for enabled tools, including commands outside the sandbox. Explicit deny rules still apply. Access resets on profile change or reload and does not transfer to subagents.
-- **VNCheater sign-in** — If a chat or title request returns HTTP 401, the app checks your account before clearing your sign-in. If your session is active, retry later or select another model. If verification is unavailable, use **Settings > AI > LLM Providers > VNCheater > Refresh**. The app never resends a rejected message during this check.
+- **VNCheater sign-in** — If a chat or title request returns HTTP 401, the app checks your account before clearing your sign-in. If your session is active, the app can retry a rejected request once before streaming begins. If verification is unavailable, use **Settings > AI > LLM Providers > VNCheater > Refresh**.
+- **Switching models** — When a model such as Beam requires missing reasoning from earlier replies, Agents can send affected exchanges as quoted history. Completed tool calls stay paired with their results. This leaves your saved chat unchanged.
 - **Math in Agents** — Inline `$...$` and `\(...\)` formulas and display `$$...$$` and `\[...\]` equations render locally. Click a formula to copy its LaTeX. Unsupported expressions remain readable as source.
-- **Model limits** — The model picker shows VNCheater input and output limits separately. Hover over the badge for exact token counts and the maximum context window when available.
+- **Model limits** — The model picker shows VNCheater input and output limits separately. When the server offers two context sizes, choose **Default** or **Max** in the conversation. The app remembers your choice for each model.
 - **Thinking Effort** — Agents shows the levels VNCheater publishes for the selected model. Hover over a level to see its description. Selecting a level enables Thinking. Turning Thinking off keeps the selector visible and omits the effort from requests. Use **Settings > AI > LLM Providers > VNCheater > Refresh** to load changed levels and defaults.
 - **Quota** — With a VNCheater model selected, click **Quota** beside the model picker to check account and model limits.
 - **Images** — Paste, drop or attach an image. If the model cannot read it, select one with image support and send the draft. If the provider rejects an image after submission, select a compatible model and click **Retry**.

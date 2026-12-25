@@ -28,8 +28,11 @@ fn invalid_policy_cannot_trigger_setup() {
 #[test]
 #[ignore = "requires signed assets from script/bundle-focus.ps1"]
 fn packaged_setup_is_bound_to_its_version_and_contents() -> Result<()> {
-    let artifacts =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/deepseek-artifacts");
+    let artifacts = std::env::var_os("FOCUS_TEST_ARTIFACTS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/deepseek-artifacts")
+        });
     let version = Version::parse(
         fs::read_to_string(artifacts.join("release/tools/focus-version.txt"))?.trim(),
     )?;

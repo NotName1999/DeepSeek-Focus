@@ -1104,13 +1104,35 @@ pub async fn stream_completion(
     BoxStream<'static, Result<ResponseStreamEvent, LanguageModelCompletionError>>,
     RequestError,
 > {
+    stream_completion_ref(
+        client,
+        provider_name,
+        api_url,
+        api_key,
+        &request,
+        extra_headers,
+    )
+    .await
+}
+
+pub async fn stream_completion_ref(
+    client: &dyn HttpClient,
+    provider_name: &str,
+    api_url: &str,
+    api_key: &str,
+    request: &Request,
+    extra_headers: &CustomHeaders,
+) -> Result<
+    BoxStream<'static, Result<ResponseStreamEvent, LanguageModelCompletionError>>,
+    RequestError,
+> {
     let events = stream_chat_completion(
         client,
         provider_name,
         api_url,
         api_key,
         extra_headers,
-        &request,
+        request,
     )
     .await?;
     let provider_name =
@@ -1144,10 +1166,9 @@ pub async fn stream_completion(
                     }
                     Err(error) => {
                         log::error!(
-                            "Failed to parse OpenAI response into ResponseStreamResult: `{}`\n\
-                            Response: `{}`",
-                            error,
-                            value,
+                            "Invalid chat stream event from {provider_name} at line {}, column {}",
+                            error.line(),
+                            error.column(),
                         );
                         Some(Err(LanguageModelCompletionError::DeserializeResponse {
                             provider: provider_name,

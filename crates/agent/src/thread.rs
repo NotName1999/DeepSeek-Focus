@@ -3122,6 +3122,25 @@ impl Thread {
         Ok(events_rx)
     }
 
+    async fn await_completion_start<T>(
+        cancellation: &mut watch::Receiver<bool>,
+        request: impl Future<Output = T>,
+    ) -> Option<T> {
+        let request = request.fuse();
+        futures::pin_mut!(request);
+        while !*cancellation.borrow() {
+            futures::select_biased! {
+                changed = cancellation.changed().fuse() => {
+                    if changed.is_err() {
+                        return None;
+                    }
+                }
+                result = request => return Some(result),
+            }
+        }
+        None
+    }
+
     async fn run_turn_internal(
         this: &WeakEntity<Self>,
         event_stream: &ThreadEventStream,
@@ -3255,7 +3274,18 @@ impl Thread {
             log::debug!("Calling model.stream_completion, attempt {}", attempt);
 
             let events = match provider {
-                Ok(provider) => provider.stream_completion(&model, request, cx).await,
+                Ok(provider) => {
+                    let Some(result) = Self::await_completion_start(
+                        &mut cancellation_rx,
+                        provider.stream_completion(&model, request, cx),
+                    )
+                    .await
+                    else {
+                        log::debug!("Turn cancelled before the model stream opened");
+                        return Ok(());
+                    };
+                    result
+                }
                 Err(error) => Err(error),
             };
             let (mut events, mut error) = match events {
@@ -3319,7 +3349,6 @@ impl Thread {
                     let mut batch_error = None;
 
                     for event in batch {
-                        log::trace!("Received completion event: {:?}", event);
                         match event {
                             Ok(event) => {
                                 match this.handle_completion_event(
@@ -3611,15 +3640,14 @@ impl Thread {
         let result: Result<ControlFlow<()>> = async {
             let provider =
                 cx.update(|cx| LanguageModelRegistry::read_global(cx).provider_for_model(&model))?;
-            let stream = futures::select_biased! {
-                _ = cancellation_rx.changed().fuse() => {
-                    if *cancellation_rx.borrow() {
-                        log::debug!("Compaction cancelled before request started");
-                        return Ok(ControlFlow::Break(()));
-                    }
-                    return Ok(ControlFlow::Continue(()));
-                }
-                result = provider.stream_completion(&model, request, cx).fuse() => result,
+            let Some(stream) = Self::await_completion_start(
+                &mut cancellation_rx,
+                provider.stream_completion(&model, request, cx),
+            )
+            .await
+            else {
+                log::debug!("Compaction cancelled before the model stream opened");
+                return Ok(ControlFlow::Break(()));
             };
             let mut stream = stream?;
 
@@ -7424,6 +7452,29 @@ mod tests {
     use serde_json::json;
     use settings::LanguageModelProviderSetting;
     use std::sync::Arc;
+
+    #[gpui::test]
+    async fn test_cancel_while_waiting_for_model_headers(cx: &mut TestAppContext) {
+        let (mut cancel, mut cancellation) = watch::channel(false);
+        let (send, receive) = oneshot::channel::<()>();
+        let pending = cx
+            .background_executor
+            .spawn(async move { Thread::await_completion_start(&mut cancellation, receive).await });
+        cx.run_until_parked();
+        assert!(!send.is_canceled());
+        cancel.send(true).expect("turn should still be waiting");
+        cx.run_until_parked();
+        assert!(send.is_canceled());
+        assert!(pending.await.is_none());
+
+        let (mut cancel, mut cancellation) = watch::channel(false);
+        cancel.send(true).expect("cancel before the first poll");
+        assert!(
+            Thread::await_completion_start(&mut cancellation, std::future::ready(()))
+                .await
+                .is_none()
+        );
+    }
 
     #[gpui::test]
     async fn test_tool_call_events_preserve_opaque_id_storage(cx: &mut TestAppContext) {

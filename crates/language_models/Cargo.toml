@@ -32,6 +32,7 @@ convert_case.workspace = true
 copilot_chat.workspace = true
 copilot_ui.workspace = true
 credentials_provider.workspace = true
+db.workspace = true
 deepseek = { workspace = true, features = ["schemars"] }
 fs.workspace = true
 futures.workspace = true
