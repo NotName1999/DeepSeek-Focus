@@ -5,13 +5,13 @@
 
 An independent, agent-first fork of [Zed](https://github.com/zed-industries/zed) for Windows, built with Rust and GPUI. The Agent opens in the center. Select a file to review it on the right without leaving the conversation.
 
-The Windows release uses version **1.0.0** to match the VNCheater IDE version policy. If you have the earlier 1.35.0 build, close the app and run [Setup.exe](https://github.com/NotName1999/DeepSeek-Focus/releases/download/v1.0.0/Setup.exe) once to switch to this version series. Keep the existing installation directory to retain your settings.
+Download [DeepSeek Focus 1.0.1 for Windows x64](https://github.com/NotName1999/DeepSeek-Focus/releases/download/v1.0.1/Setup.exe). If you have the earlier 1.35.0 build, close the app and run Setup once to switch to the 1.0 series. Keep the existing installation directory to retain your settings.
 
 ![DeepSeek Focus home screen](assets/readme/focus-home.png)
 
 ## Get started
 
-1. For a published build, download `Setup.exe` from its release page. The installer is unsigned. Compare its SHA-256 with the checksum file attached to the release before running it.
+1. For a published build, download `Setup.exe` from its release page. The installer has a detached updater signature and no Windows Authenticode certificate. Compare its SHA-256 with the checksum file attached to the release before running it.
 2. Install for your Windows user and open a project. Only trust folders you have reviewed.
 3. Sign in with VNCheater to sync the available models, or open **Settings → AI → LLM Providers → Add Provider** to configure an OpenAI-compatible or Anthropic-compatible API. Your provider determines where your prompts go.
 
@@ -30,6 +30,7 @@ When a newer stable version and its matching GitHub release link are available, 
 - **Discord Rich Presence** — Enabled by default. For eligible local projects it shares the project name, active file name and elapsed time. Private files and restricted workspaces are filtered. To turn sharing off, open **Settings → General → Privacy → Discord Rich Presence** before opening a project.
 - **Permissions** — Open **Permissions** in a trusted native conversation to enable **Full Access**. It approves pending and future requests for enabled tools, including commands outside the sandbox. Explicit deny rules still apply. Access resets on profile change or reload and does not transfer to subagents.
 - **VNCheater sign-in** — If a chat or title request returns HTTP 401, the app checks your account before clearing your sign-in. If your session is active, retry later or select another model. If verification is unavailable, use **Settings > AI > LLM Providers > VNCheater > Refresh**. The app never resends a rejected message during this check.
+- **Thinking Effort** — Agents shows the levels VNCheater publishes for the selected model. Hover over a level to see its description. Selecting a level enables Thinking. Turning Thinking off keeps the selector visible and omits the effort from requests. Use **Settings > AI > LLM Providers > VNCheater > Refresh** to load changed levels and defaults.
 - **Quota** — With a VNCheater model selected, click **Quota** beside the model picker to check account and model limits.
 - **Images** — Paste, drop or attach an image. If the model cannot read it, select one with image support and send the draft. If the provider rejects an image after submission, select a compatible model and click **Retry**.
 - **System rules** — Open **Settings > System > Agent System Rules**. **Save Rules** replaces the native agent's default instructions for subsequent requests. **Restore Defaults** removes the override. Project rules, skills, tools and runtime context remain available.

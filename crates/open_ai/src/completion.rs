@@ -264,7 +264,7 @@ pub fn into_open_ai(
             LanguageModelToolChoice::Any => crate::ToolChoice::Required,
             LanguageModelToolChoice::None => crate::ToolChoice::None,
         }),
-        reasoning_effort,
+        reasoning_effort: reasoning_effort.map(|effort| effort.value().to_owned()),
         service_tier,
     })
 }
@@ -2856,7 +2856,10 @@ mod tests {
                 response.reasoning.as_ref().map(|config| config.effort),
                 effort
             );
-            assert_eq!(chat.reasoning_effort, effort);
+            assert_eq!(
+                chat.reasoning_effort.as_deref(),
+                effort.map(ReasoningEffort::value)
+            );
 
             for (endpoint, serialized) in [
                 ("responses", serde_json::to_value(response)?),

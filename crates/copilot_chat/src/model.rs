@@ -50,6 +50,7 @@ pub fn language_model(model: &CopilotChatModel) -> LanguageModel {
                     _ => language_model::SharedString::from(level.clone()),
                 };
                 LanguageModelEffortLevel {
+                    description: None,
                     name,
                     value: language_model::SharedString::from(level.clone()),
                     is_default: level == "high",

@@ -548,6 +548,7 @@ pub fn language_model(model: &cloud_llm_client::LanguageModel) -> LanguageModel 
             .supported_effort_levels
             .iter()
             .map(|effort_level| LanguageModelEffortLevel {
+                description: None,
                 name: effort_level.name.clone().into(),
                 value: effort_level.value.clone().into(),
                 is_default: effort_level.is_default.unwrap_or(false),

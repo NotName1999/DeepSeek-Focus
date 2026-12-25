@@ -417,6 +417,7 @@ fn language_model(model: &open_router::Model) -> LanguageModel {
     let supported_effort_levels = efforts
         .iter()
         .map(|&effort| LanguageModelEffortLevel {
+            description: None,
             name: effort.label().into(),
             value: effort.value().into(),
             is_default: Some(effort) == default_effort,

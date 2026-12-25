@@ -578,12 +578,14 @@ async fn test_thinking_allowed_when_model_cannot_disable_thinking(cx: &mut TestA
     fake.update_model("fake", |model| {
         model.supported_effort_levels = [
             language_model::LanguageModelEffortLevel {
+                description: None,
                 name: "High".into(),
                 value: "high".into(),
                 is_default: true,
                 supports_disabling_thinking: Some(true),
             },
             language_model::LanguageModelEffortLevel {
+                description: None,
                 name: "Max".into(),
                 value: "max".into(),
                 is_default: false,

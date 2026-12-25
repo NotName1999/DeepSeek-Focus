@@ -24,10 +24,7 @@ use language_model::{
     VNC_PROVIDER_NAME, chat_completion::ChatCompletionEventMapper, unavailable_error,
 };
 use oauth_callback_server::OAuthCallbackParams;
-use open_ai::{
-    ReasoningEffort,
-    completion::{ChatCompletionMaxTokensParameter, into_open_ai},
-};
+use open_ai::completion::{ChatCompletionMaxTokensParameter, into_open_ai};
 use rand::{TryRngCore as _, rngs::OsRng};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -37,7 +34,7 @@ use url::Url;
 const API: &str = "https://vncheater.com/api/ai";
 const IDE_VERSION: &str = match option_env!("RELEASE_VERSION") {
     Some(version) => version,
-    None => "1.0.0",
+    None => "1.0.1",
 };
 const CLIENT_ID: &str = "vncheater-ide";
 const SESSION_ENDED: &str = "Your VNCheater session is no longer valid. Please sign in again.";
@@ -130,6 +127,7 @@ struct ApiError {
     status: u16,
     revoked: bool,
     suspended: bool,
+    invalid_input: bool,
     download_url: Option<Url>,
     retry_after: Option<std::time::Duration>,
     message: String,
@@ -161,18 +159,18 @@ impl ApiError {
                         | "session_expired"
                 ));
         let retry_after = retry_after.and_then(|value| value.to_str().ok()?.parse::<u64>().ok());
+        let invalid_image = matches!(status, 400 | 422)
+            && matches!(
+                code,
+                "unsupported_image"
+                    | "unsupported_image_input"
+                    | "vision_not_supported"
+                    | "image_not_supported"
+            );
+        let invalid_effort = status == 400 && code == "reasoning_effort_not_allowed";
         let message = match status {
-            400 | 422
-                if matches!(
-                    code,
-                    "unsupported_image"
-                        | "unsupported_image_input"
-                        | "vision_not_supported"
-                        | "image_not_supported"
-                ) =>
-            {
-                "This model rejected the image. Select a model with image support and retry.".into()
-            }
+            _ if invalid_image => "This model rejected the image. Select a model with image support and retry.".into(),
+            _ if invalid_effort => "This model no longer accepts the selected Thinking Effort. Refresh VNCheater models in Settings and choose an available level.".into(),
             400 if code == "invalid_grant" => "Authorization expired. Please sign in again.".into(),
             401 if revoked => SESSION_ENDED.into(),
             401 => "VNCheater could not verify your session (HTTP 401). Refresh your account in Settings.".into(),
@@ -203,6 +201,7 @@ impl ApiError {
             status,
             revoked,
             suspended: status == 403 && code == "ai_suspended",
+            invalid_input: invalid_image || invalid_effort,
             download_url: download_url(&envelope["error"]),
             retry_after: retry_after
                 .filter(|_| matches!(status, 429 | 502 | 503))
@@ -340,6 +339,74 @@ const OUTPUT_KEYS: &[&str] = &[
     "output_token_limit",
 ];
 
+fn effort_value(level: &Value) -> Option<&str> {
+    level
+        .as_str()
+        .or_else(|| level["effort"].as_str())
+        .filter(|value| !value.trim().is_empty())
+}
+
+fn reasoning_levels(metadata: &Value) -> Option<&[Value]> {
+    let sources = [metadata, &metadata["capabilities"]];
+    if sources.iter().any(|source| {
+        ["supports_reasoning", "reasoning", "supports_thinking"]
+            .iter()
+            .any(|key| source[key] == false)
+    }) {
+        return Some(&[]);
+    }
+    sources.into_iter().find_map(|source| {
+        source["supported_reasoning_levels"]
+            .as_array()
+            .or_else(|| source["supported_reasoning_efforts"].as_array())
+            .map(Vec::as_slice)
+    })
+}
+
+fn default_effort(metadata: &Value) -> Option<&str> {
+    [metadata, &metadata["capabilities"]]
+        .into_iter()
+        .find_map(|source| {
+            effort_value(&source["default_reasoning_level"])
+                .or_else(|| effort_value(&source["default_reasoning_effort"]))
+        })
+}
+
+fn effort_levels(metadata: &Value) -> Vec<LanguageModelEffortLevel> {
+    let levels = reasoning_levels(metadata).unwrap_or_default();
+    let default = default_effort(metadata).or_else(|| {
+        levels
+            .iter()
+            .filter(|level| level["is_default"] == true)
+            .find_map(effort_value)
+    });
+    let mut seen = collections::HashSet::default();
+    levels
+        .iter()
+        .filter_map(|level| {
+            let value = effort_value(level)?;
+            if !seen.insert(value) {
+                return None;
+            }
+            let label = level["label"]
+                .as_str()
+                .or_else(|| level["name"].as_str())
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or(value);
+            Some(LanguageModelEffortLevel {
+                name: label.to_owned().into(),
+                value: value.to_owned().into(),
+                description: level["description"]
+                    .as_str()
+                    .filter(|text| !text.trim().is_empty() && *text != label)
+                    .map(|text| text.to_owned().into()),
+                is_default: Some(value) == default,
+                supports_disabling_thinking: None,
+            })
+        })
+        .collect()
+}
+
 impl Model {
     fn parse(id: &str, metadata: &Value) -> Self {
         let known = open_ai::Model::from_id(id).ok();
@@ -402,56 +469,7 @@ impl Model {
                 .iter()
                 .any(|prefix| name.starts_with(prefix))
         });
-        let levels = metadata["supported_reasoning_levels"]
-            .as_array()
-            .or_else(|| metadata["supported_reasoning_efforts"].as_array())
-            .or_else(|| metadata["capabilities"]["supported_reasoning_levels"].as_array())
-            .or_else(|| metadata["capabilities"]["supported_reasoning_efforts"].as_array());
-        let reasoning = capability(&["supports_reasoning", "reasoning", "supports_thinking"]);
-        let deepseek = matches!(
-            id.strip_prefix("deepseek/").unwrap_or(id),
-            "deepseek-v4-pro" | "deepseek-flash" | "deepseek-v4.1-flash"
-        );
-        let astra = matches!(id, "gpt-6.3-astra" | "openai/gpt-6.3-astra");
-        let supported = ReasoningEffort::OPENAI_COMPATIBLE_SELECTABLE
-            .into_iter()
-            .filter(|effort| {
-                if reasoning == Some(false) {
-                    return false;
-                }
-                if let Some(levels) = levels {
-                    return levels.iter().any(|level| {
-                        level.as_str().or_else(|| level["effort"].as_str()) == Some(effort.value())
-                    });
-                }
-                if astra || deepseek {
-                    return matches!(
-                        effort,
-                        ReasoningEffort::Low | ReasoningEffort::High | ReasoningEffort::Max
-                    );
-                }
-                known.as_ref().map_or(reasoning == Some(true), |model| {
-                    model.supported_reasoning_efforts().contains(effort)
-                })
-            })
-            .collect::<Vec<_>>();
-        let default = metadata["default_reasoning_level"]
-            .as_str()
-            .or_else(|| metadata["default_reasoning_effort"].as_str())
-            .unwrap_or(if deepseek { "high" } else { "medium" });
-        let default = supported
-            .iter()
-            .find(|effort| effort.value() == default)
-            .or_else(|| supported.first());
-        let effort_levels = supported
-            .iter()
-            .map(|effort| LanguageModelEffortLevel {
-                name: effort.label().into(),
-                value: effort.value().into(),
-                is_default: Some(effort) == default,
-                supports_disabling_thinking: None,
-            })
-            .collect::<Vec<_>>();
+        let effort_levels = effort_levels(metadata);
         let display = metadata["display_name"]
             .as_str()
             .or_else(|| metadata["name"].as_str())
@@ -504,21 +522,23 @@ impl Model {
                         .iter()
                         .find(|level| level.is_default)
                 })
-                .and_then(|level| level.value.parse::<ReasoningEffort>().ok())
+                .map(|level| level.value.to_string())
         } else {
             None
         };
         request.speed = None;
-        into_open_ai(
+        let mut completion = into_open_ai(
             request,
             &model.id.0,
             self.parallel_tools,
             true,
             model.max_output_tokens,
             ChatCompletionMaxTokensParameter::MaxCompletionTokens,
-            effort,
+            None,
             false,
-        )
+        )?;
+        completion.reasoning_effort = effort;
+        Ok(completion)
     }
 }
 
@@ -528,13 +548,20 @@ async fn model_details(
     id: String,
     mut metadata: Value,
 ) -> Result<Model> {
-    if (limit(&metadata, CONTEXT_KEYS).is_none() || limit(&metadata, OUTPUT_KEYS).is_none())
-        && !matches!(id.as_str(), "." | "..")
+    let listed_levels = reasoning_levels(&metadata);
+    let explicitly_disabled = matches!(listed_levels, Some([]));
+    if (limit(&metadata, CONTEXT_KEYS).is_none()
+        || limit(&metadata, OUTPUT_KEYS).is_none()
+        || listed_levels.is_none()
+        || (!explicitly_disabled && default_effort(&metadata).is_none()))
+        && !id
+            .split('/')
+            .any(|segment| matches!(segment, "" | "." | ".."))
     {
         let mut url = Url::parse(&format!("{API}/v1/models"))?;
         url.path_segments_mut()
             .map_err(|_| anyhow!("Invalid model URL."))?
-            .push(&id);
+            .extend(id.split('/'));
         let path = url
             .as_str()
             .strip_prefix(API)
@@ -542,12 +569,19 @@ async fn model_details(
             .trim_start_matches('/');
         match request(client, path, Some(token), None).await {
             Ok(details) => {
-                let details = details["data"]
-                    .as_object()
-                    .or_else(|| details["model"].as_object())
-                    .or_else(|| details.as_object());
-                if let (Some(metadata), Some(details)) = (metadata.as_object_mut(), details) {
-                    for (key, value) in details {
+                let details = if details["data"].is_object() {
+                    &details["data"]
+                } else if details["model"].is_object() {
+                    &details["model"]
+                } else {
+                    &details
+                };
+                if let (Some(metadata), Some(fields)) =
+                    (metadata.as_object_mut(), details.as_object())
+                {
+                    let disabled =
+                        explicitly_disabled || matches!(reasoning_levels(details), Some([]));
+                    for (key, value) in fields {
                         if value.is_null() {
                             continue;
                         }
@@ -558,6 +592,20 @@ async fn model_details(
                         } else {
                             metadata.insert(key.clone(), value.clone());
                         }
+                    }
+                    if disabled {
+                        metadata.insert("supported_reasoning_levels".into(), json!([]));
+                    } else if let Some(levels) = reasoning_levels(details) {
+                        metadata.insert(
+                            "supported_reasoning_levels".into(),
+                            Value::Array(levels.to_vec()),
+                        );
+                    }
+                    if let Some(default) = default_effort(details) {
+                        metadata.insert(
+                            "default_reasoning_level".into(),
+                            Value::String(default.to_owned()),
+                        );
                     }
                 }
             }
@@ -576,10 +624,15 @@ async fn model_details(
     Ok(Model::parse(&id, &metadata))
 }
 
-async fn catalog(client: &dyn HttpClient, token: &str) -> Result<Vec<Model>> {
+async fn catalog(client: &dyn HttpClient, token: &str, refresh: bool) -> Result<Vec<Model>> {
     let mut entries = Vec::new();
     let mut ids = collections::HashSet::default();
-    let mut path = "v1/models".to_owned();
+    let mut path = if refresh {
+        "v1/models?refresh=1"
+    } else {
+        "v1/models"
+    }
+    .to_owned();
     let mut preferred = None;
     loop {
         let page = request(client, &path, Some(token), None).await?;
@@ -625,7 +678,8 @@ async fn catalog(client: &dyn HttpClient, token: &str) -> Result<Vec<Model>> {
             .or_else(|| entries.last().map(|(id, _)| id.as_str()))
             .context("Missing model page cursor.")?;
         path = format!(
-            "v1/models?{}",
+            "v1/models?{}{}",
+            if refresh { "refresh=1&" } else { "" },
             url::form_urlencoded::Serializer::new(String::new())
                 .append_pair("after", cursor)
                 .finish()
@@ -976,7 +1030,7 @@ impl State {
                 let models = if operation == Operation::Quota {
                     None
                 } else {
-                    Some(catalog(client.as_ref(), &token).await?)
+                    Some(catalog(client.as_ref(), &token, operation == Operation::Refresh).await?)
                 };
                 let empty = models.as_ref().is_some_and(Vec::is_empty);
                 this.update(cx, |state, _| {
@@ -1371,7 +1425,7 @@ impl LanguageModelClient for VncProvider {
                         log::debug!("VNCheater session already closed");
                     }
                     if matches!(error.status, 401..=403 | 426 | 429 | 502 | 503)
-                        || error.message.starts_with("This model rejected")
+                        || error.invalid_input
                     {
                         let category = match error.status {
                             401 if error.revoked => ProviderErrorCategory::Authentication,
@@ -2007,70 +2061,159 @@ mod tests {
     }
 
     #[test]
-    fn vnc_effort_falls_back_only_when_metadata_is_missing() -> Result<()> {
-        let astra = Model::parse("gpt-6.3-astra", &json!({}));
-        let values = |model: &Model| {
-            model
-                .language_model
-                .supported_effort_levels
-                .iter()
-                .map(|level| level.value.to_string())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(values(&astra), ["low", "high", "max"]);
-        let deepseek = Model::parse("deepseek/deepseek-v4-pro", &json!({}));
-        assert_eq!(values(&deepseek), ["low", "high", "max"]);
-        assert_eq!(
-            deepseek
-                .language_model
-                .default_effort_level()
-                .map(|level| level.value.to_string())
-                .as_deref(),
-            Some("high")
-        );
-        for metadata in [
-            json!({"supports_thinking":false}),
-            json!({"supported_reasoning_levels":[]}),
-            json!({"capabilities":{"supports_reasoning":false, "supported_reasoning_efforts":["max"]}}),
-            json!({"supported_reasoning_levels":["ultra"]}),
-        ] {
-            assert!(
-                !Model::parse("gpt-6.3-astra", &metadata)
-                    .language_model
-                    .supports_thinking
-            );
-        }
-        assert!(
-            !Model::parse("unrelated", &json!({}))
-                .language_model
-                .supports_thinking
-        );
-        let explicit = Model::parse(
+    fn vnc_effort_never_infers_options_from_a_model_id() -> Result<()> {
+        for id in [
+            "deepseek/deepseek-v4-pro",
             "gpt-6.3-astra",
-            &json!({
-                "capabilities":{"supported_reasoning_efforts":["medium", {"effort":"high"}]}
-            }),
-        );
-        assert_eq!(values(&explicit), ["medium", "high"]);
-        for (enabled, effort, expected) in [
-            (true, "max", Some("max")),
-            (true, "high", Some("high")),
-            (false, "high", None),
-            (true, "ultra", Some("low")),
+            "gpt-5",
+            "custom",
         ] {
-            let request = astra.chat_request(LanguageModelRequest {
-                thinking_allowed: enabled,
-                thinking_effort: Some(effort.to_owned()),
-                ..Default::default()
-            })?;
-            let body = serde_json::to_value(request)?;
-            assert_eq!(body["reasoning_effort"].as_str(), expected);
+            for metadata in [
+                json!({}),
+                json!({"supports_reasoning": true}),
+                json!({"supports_thinking": false, "supported_reasoning_levels": ["high"]}),
+                json!({"supported_reasoning_levels": []}),
+                json!({"capabilities":{"supports_reasoning":false, "supported_reasoning_efforts":["max"]}}),
+                json!({"supported_reasoning_levels":[null, {}, "   ", {"effort":42}]}),
+            ] {
+                let model = Model::parse(id, &metadata);
+                assert!(!model.language_model.supports_thinking);
+                let request = model.chat_request(LanguageModelRequest {
+                    thinking_allowed: true,
+                    thinking_effort: Some("high".into()),
+                    ..Default::default()
+                })?;
+                assert!(
+                    serde_json::to_value(request)?
+                        .get("reasoning_effort")
+                        .is_none()
+                );
+            }
         }
         Ok(())
     }
 
     #[test]
-    fn vnc_request_uses_metadata_and_filters_ultra() -> Result<()> {
+    fn vnc_effort_preserves_server_order_descriptions_and_values() -> Result<()> {
+        let model = Model::parse(
+            "gpt-6.3-astra",
+            &json!({
+                "default_reasoning_level": "low",
+                "supported_reasoning_levels": [
+                    {"effort":"adaptive-v2","label":"Adaptive","description":"Adjusts to the task"},
+                    {"effort":"low","description":"Fast responses with lighter reasoning"},
+                    {"effort":"adaptive-v2","label":"Duplicate"}, "xhigh", "max"
+                ]
+            }),
+        );
+        let levels = &model.language_model.supported_effort_levels;
+        assert_eq!(
+            levels
+                .iter()
+                .map(|level| level.value.as_str())
+                .collect::<Vec<_>>(),
+            ["adaptive-v2", "low", "xhigh", "max"]
+        );
+        let first = levels.first().context("missing adaptive effort")?;
+        assert_eq!(first.name.as_str(), "Adaptive");
+        assert_eq!(
+            first.description.as_ref().map(|text| text.as_str()),
+            Some("Adjusts to the task")
+        );
+        assert_eq!(
+            model
+                .language_model
+                .default_effort_level()
+                .context("default")?
+                .value
+                .as_str(),
+            "low"
+        );
+
+        for (enabled, selected, expected) in [
+            (true, Some("adaptive-v2"), Some("adaptive-v2")),
+            (true, Some("stale"), Some("low")),
+            (true, None, Some("low")),
+            (false, Some("xhigh"), None),
+        ] {
+            let request = model.chat_request(LanguageModelRequest {
+                thinking_allowed: enabled,
+                thinking_effort: selected.map(str::to_owned),
+                ..Default::default()
+            })?;
+            let body = serde_json::to_value(request)?;
+            assert_eq!(
+                body.get("reasoning_effort").and_then(Value::as_str),
+                expected
+            );
+            assert_eq!(body.get("reasoning_effort").is_some(), expected.is_some());
+        }
+        let switched = Model::parse(
+            "other",
+            &json!({
+                "capabilities":{"supported_reasoning_efforts":["balanced",{"effort":"deep"}],"default_reasoning_effort":"old"}
+            }),
+        );
+        assert!(switched.language_model.default_effort_level().is_none());
+        let request = switched.chat_request(LanguageModelRequest {
+            thinking_allowed: true,
+            thinking_effort: Some("adaptive-v2".into()),
+            ..Default::default()
+        })?;
+        assert!(request.reasoning_effort.is_none());
+        Ok(())
+    }
+
+    #[gpui::test]
+    async fn vnc_refresh_resolves_missing_efforts_and_drops_stale_choices(cx: &mut TestAppContext) {
+        let client = FakeHttpClient::create(|request| async move {
+            let body = match request.uri().path() {
+                "/api/ai/oauth/me" => json!({}),
+                "/api/ai/v1/models" => {
+                    let levels = if request.uri().query() == Some("refresh=1") {
+                        json!({"supported_reasoning_levels":[]})
+                    } else {
+                        json!({})
+                    };
+                    json!({"data":[
+                        {"id":"team/model:free","max_tokens":8192,"max_output_tokens":512,"capabilities":levels},
+                        {"id":"disabled","max_tokens":8192,"max_output_tokens":512,"supports_reasoning":false},
+                        {"id":"plain","max_tokens":8192,"max_output_tokens":512,"supported_reasoning_levels":[]}
+                    ]})
+                }
+                "/api/ai/v1/models/team/model:free" => json!({"data":{
+                    "id":"team/model:free","supported_reasoning_levels":["precise","fast"],
+                    "default_reasoning_level":"precise"
+                }}),
+                _ => anyhow::bail!("Unexpected metadata route {}", request.uri().path()),
+            };
+            Ok(Response::builder().body(AsyncBody::from(body.to_string()))?)
+        });
+        let provider = cx.update(|cx| VncProvider::new(client, saved_session(), cx));
+        cx.run_until_parked();
+        let original = cx
+            .read(|cx| provider.default_model(cx))
+            .expect("initial model");
+        assert_eq!(
+            original
+                .default_effort_level()
+                .expect("detail default")
+                .value
+                .as_str(),
+            "precise"
+        );
+        cx.update(|cx| provider.refresh_models(cx));
+        cx.run_until_parked();
+        let refreshed = cx
+            .read(|cx| provider.default_model(cx))
+            .expect("refreshed model");
+        assert_eq!(original.id, refreshed.id);
+        assert!(!refreshed.supports_thinking);
+        assert!(refreshed.supported_effort_levels.is_empty());
+    }
+
+    #[test]
+    fn vnc_request_uses_metadata_and_preserves_new_efforts() -> Result<()> {
         let config = Model::parse(
             "custom",
             &json!({
@@ -2091,7 +2234,7 @@ mod tests {
             ),
             (64000, 60000, Some(4000))
         );
-        assert_eq!(model.supported_effort_levels.len(), 2);
+        assert_eq!(model.supported_effort_levels.len(), 3);
         let request = config.chat_request(LanguageModelRequest {
             thread_id: Some("thread-1".into()),
             thinking_allowed: true,
@@ -2107,7 +2250,7 @@ mod tests {
                     .stream_options
                     .is_some_and(|options| options.include_usage)
         );
-        assert_eq!(request.reasoning_effort, Some(ReasoningEffort::Medium));
+        assert_eq!(request.reasoning_effort.as_deref(), Some("ultra"));
         let plain = Model::parse(
             "plain",
             &json!({"supports_tools":false,"supported_reasoning_levels":[]}),
@@ -2123,7 +2266,7 @@ mod tests {
         let revoked = Arc::new(AtomicBool::new(false));
         let client = FakeHttpClient::create({
             let revoked = revoked.clone();
-            move |request| {
+            move |mut request| {
                 let revoked = revoked.clone();
                 async move {
                     assert_eq!(request.uri().host(), Some("vncheater.com"));
@@ -2152,7 +2295,8 @@ mod tests {
                             json!({"default_model":"main","data":[{"id":"fast","context_window":8192,"max_output_tokens":2048}],"has_more":true})
                         }
                         "/api/ai/v1/models/main" => {
-                            json!({"max_input_tokens":128000,"max_output_tokens":16000})
+                            json!({"max_input_tokens":128000,"max_output_tokens":16000,
+                                "supported_reasoning_levels":[{"effort":"dynamic-v2"}]})
                         }
                         "/api/ai/oauth/revoke" => {
                             assert_eq!(request.method(), "POST");
@@ -2160,6 +2304,12 @@ mod tests {
                             json!({"ok":true,"revoked":true})
                         }
                         "/api/ai/v1/chat/completions" => {
+                            let mut bytes = Vec::new();
+                            request.body_mut().read_to_end(&mut bytes).await?;
+                            assert_eq!(
+                                serde_json::from_slice::<Value>(&bytes)?["reasoning_effort"],
+                                "dynamic-v2"
+                            );
                             return Ok(Response::builder().header("Content-Type","text/event-stream").body(AsyncBody::from(
                                 "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":80,\"completion_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":50},\"completion_tokens_details\":{\"reasoning_tokens\":6}}}\n\ndata: [DONE]\n\n"
                             ))?);
@@ -2189,7 +2339,15 @@ mod tests {
         assert_eq!(model.id.0.as_str(), "main");
         assert_eq!(model.max_output_tokens, Some(16000));
         let response = provider
-            .stream_completion(&model, LanguageModelRequest::default(), &cx.to_async())
+            .stream_completion(
+                &model,
+                LanguageModelRequest {
+                    thinking_allowed: true,
+                    thinking_effort: Some("dynamic-v2".into()),
+                    ..Default::default()
+                },
+                &cx.to_async(),
+            )
             .await
             .expect("stream");
         let events = response.collect::<Vec<_>>().await;
@@ -2391,6 +2549,7 @@ mod tests {
     async fn vnc_chat_errors_invalidate_only_the_affected_session(cx: &mut TestAppContext) {
         use ProviderErrorCategory::*;
         for (status, code, category, retry) in [
+            (400, "reasoning_effort_not_allowed", InvalidRequest, None),
             (403, "ai_access_revoked", Permission, None),
             (403, "ai_suspended", Permission, None),
             (402, "budget_exceeded", PaymentRequired, None),

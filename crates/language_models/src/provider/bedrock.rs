@@ -1496,6 +1496,7 @@ fn converse_language_model(model: &ConverseModel) -> LanguageModel {
             .filter(|_| !model.thinking_disabled)
             .flat_map(ConverseThinking::efforts)
             .map(|effort| LanguageModelEffortLevel {
+                description: None,
                 name: effort.label().into(),
                 value: effort.as_str().into(),
                 is_default: Some(*effort) == default_effort,
@@ -1666,6 +1667,7 @@ fn mantle_supported_effort_levels(model: &MantleModel) -> Vec<LanguageModelEffor
         .iter()
         .copied()
         .map(|effort| LanguageModelEffortLevel {
+            description: None,
             name: effort.label().into(),
             value: effort.value().into(),
             is_default: effort == default_effort,

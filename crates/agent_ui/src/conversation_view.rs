@@ -4928,8 +4928,9 @@ pub(crate) mod tests {
         let model = provider.update_model("fake", |model| {
             model.supports_thinking = true;
             model.supports_disabling_thinking = true;
-            model.supported_effort_levels = [("low", "Low"), ("high", "High")]
+            model.supported_effort_levels = [("low", "Low"), ("adaptive-v2", "Adaptive")]
                 .map(|(value, name)| language_model::LanguageModelEffortLevel {
+                    description: Some("Adjusts to the task".into()),
                     name: name.into(),
                     value: value.into(),
                     is_default: value == "low",
@@ -4954,23 +4955,26 @@ pub(crate) mod tests {
         cx.focus(&editor);
         cx.dispatch_action(ToggleThinkingEffortMenu);
         cx.run_until_parked();
-        let high = cx
-            .debug_bounds("MENU_ITEM-High")
+        let adaptive = cx
+            .debug_bounds("MENU_ITEM-Adaptive")
             .expect("effort menu while off");
         assert!(!thread.read_with(cx, |thread, _| thread.thinking_enabled()));
-        cx.simulate_click(high.center(), gpui::Modifiers::default());
+        cx.simulate_click(adaptive.center(), gpui::Modifiers::default());
         cx.run_until_parked();
         let saved = saved_agent_settings(&settings).await;
         for model in [&saved["default_model"], &saved["favorite_models"][0]] {
             assert_eq!(model["enable_thinking"], true);
-            assert_eq!(model["effort"], "high");
+            assert_eq!(model["effort"], "adaptive-v2");
         }
         cx.focus(&editor);
         cx.dispatch_action(ToggleThinkingMode);
         cx.run_until_parked();
         thread.read_with(cx, |thread, _| {
             assert!(!thread.thinking_enabled());
-            assert_eq!(thread.thinking_effort().map(String::as_str), Some("high"));
+            assert_eq!(
+                thread.thinking_effort().map(String::as_str),
+                Some("adaptive-v2")
+            );
         });
         let before = saved_agent_settings(&settings).await;
         assert_eq!(before["default_model"]["enable_thinking"], false);
@@ -5261,6 +5265,7 @@ pub(crate) mod tests {
                 model.supports_thinking = true;
                 model.supports_disabling_thinking = false;
                 model.supported_effort_levels = [language_model::LanguageModelEffortLevel {
+                    description: None,
                     name: "Low".into(),
                     value: "low".into(),
                     is_default: true,

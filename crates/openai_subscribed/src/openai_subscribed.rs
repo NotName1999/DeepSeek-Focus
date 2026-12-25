@@ -788,6 +788,7 @@ pub fn language_model(model: &ChatGptModel) -> LanguageModel {
             };
 
             Some(LanguageModelEffortLevel {
+                description: None,
                 name: name.into(),
                 value: value.into(),
                 is_default: Some(effort) == default_effort,

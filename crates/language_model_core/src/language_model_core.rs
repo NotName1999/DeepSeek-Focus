@@ -729,6 +729,7 @@ impl LanguageModelToolUseInput {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LanguageModelEffortLevel {
+    pub description: Option<SharedString>,
     pub name: SharedString,
     pub value: SharedString,
     pub is_default: bool,

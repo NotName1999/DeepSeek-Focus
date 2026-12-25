@@ -658,6 +658,7 @@ fn language_model(model: &DiscoveredModel, subscription: OpenCodeSubscription) -
                 .map(|(i, effort)| {
                     let (name, value) = reasoning_effort_display(effort);
                     LanguageModelEffortLevel {
+                        description: None,
                         name: name.into(),
                         value: value.into(),
                         is_default: i == default_index,

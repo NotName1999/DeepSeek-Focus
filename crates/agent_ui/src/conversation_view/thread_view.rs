@@ -7199,7 +7199,7 @@ impl ThreadView {
         PopoverMenu::new("effort-selector")
             .trigger_with_tooltip(trigger, tooltip)
             .menu(move |window, cx| {
-                Some(ContextMenu::build(window, cx, |mut menu, _window, _cx| {
+                Some(ContextMenu::build(window, cx, |mut menu, _window, cx| {
                     menu = menu.header(menu_title);
 
                     for effort_level in supported_effort_levels.clone() {
@@ -7207,7 +7207,13 @@ impl ThreadView {
                             .as_ref()
                             .is_some_and(|selected| selected.value == effort_level.value);
                         let entry = ContextMenuEntry::new(effort_level.name)
-                            .toggleable(IconPosition::End, is_selected);
+                            .toggleable(IconPosition::End, is_selected)
+                            .when_some(effort_level.description, |entry, description| {
+                                entry.documentation_aside(
+                                    crate::ui::documentation_aside_side(cx),
+                                    move |_| description.clone().into_any_element(),
+                                )
+                            });
 
                         let pick_effort = |thread_only: Option<bool>| {
                             let effort = effort_level.value.clone();

@@ -416,6 +416,7 @@ fn language_model(model: &google_ai::Model) -> LanguageModel {
             .supported_thinking_levels
             .iter()
             .map(|level| LanguageModelEffortLevel {
+                description: None,
                 name: level.name().into(),
                 value: level.value().into(),
                 is_default: Some(*level) == model.default_thinking_level,

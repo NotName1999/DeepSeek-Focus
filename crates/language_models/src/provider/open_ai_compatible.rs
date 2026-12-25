@@ -378,6 +378,7 @@ fn supported_thinking_effort_levels(model: &AvailableModel) -> Vec<LanguageModel
     open_ai::ReasoningEffort::OPENAI_COMPATIBLE_SELECTABLE
         .into_iter()
         .map(|effort| LanguageModelEffortLevel {
+            description: None,
             name: effort.label().into(),
             value: effort.value().into(),
             is_default: effort == default_effort,

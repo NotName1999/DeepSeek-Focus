@@ -308,18 +308,21 @@ fn language_model(model: &deepseek::Model) -> LanguageModel {
         supported_effort_levels: if supports_thinking {
             Arc::new([
                 LanguageModelEffortLevel {
+                    description: None,
                     name: "Low".into(),
                     value: "low".into(),
                     is_default: false,
                     supports_disabling_thinking: None,
                 },
                 LanguageModelEffortLevel {
+                    description: None,
                     name: "High".into(),
                     value: "high".into(),
                     is_default: true,
                     supports_disabling_thinking: None,
                 },
                 LanguageModelEffortLevel {
+                    description: None,
                     name: "Max".into(),
                     value: "max".into(),
                     is_default: false,

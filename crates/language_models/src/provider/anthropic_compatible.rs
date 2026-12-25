@@ -222,6 +222,7 @@ impl AnthropicCompatibleLanguageModelProvider {
                         anthropic::Effort::Max => ("Max".into(), "max".into()),
                     };
                     language_model::LanguageModelEffortLevel {
+                        description: None,
                         name,
                         value,
                         is_default,

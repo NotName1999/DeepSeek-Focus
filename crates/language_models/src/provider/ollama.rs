@@ -1202,6 +1202,7 @@ fn ollama_effort_levels(model: &ollama::Model) -> Vec<LanguageModelEffortLevel> 
                 _ => SharedString::from(value.clone()),
             };
             Some(LanguageModelEffortLevel {
+                description: None,
                 name,
                 value: SharedString::from(value.clone()),
                 is_default: matches!(
