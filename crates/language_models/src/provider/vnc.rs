@@ -1758,6 +1758,32 @@ impl LanguageModelProvider for VncProvider {
             }).detach_and_log_err(cx);
         });
     }
+    fn supports_quota(&self, _: &App) -> bool {
+        true
+    }
+
+    fn quota_fraction_left(&self, model: &LanguageModelId, cx: &mut App) -> Option<f32> {
+        let state = self.state.read(cx);
+        state.session.as_ref()?;
+        let quota = &state.quota;
+        let limits = state
+            .models
+            .iter()
+            .find(|item| &item.language_model.id == model)
+            .and_then(|item| quota.model_quota(item))
+            .filter(|value| value["unlimited"] != true);
+        let model_limits = ["window_", "total_"]
+            .into_iter()
+            .filter_map(|prefix| QuotaLine::parse("", limits?, prefix));
+        let account_limits = ["window", "monthly", "total"]
+            .into_iter()
+            .filter_map(|key| QuotaLine::parse("", &quota.limits[key], ""));
+        model_limits
+            .chain(account_limits)
+            .map(|line| (line.remaining / line.limit) as f32)
+            .reduce(f32::min)
+    }
+
     fn quota_view(&self, model: &LanguageModelId, cx: &mut App) -> Option<gpui::AnyView> {
         self.state.update(cx, |state, cx| {
             if state.session.is_some() {

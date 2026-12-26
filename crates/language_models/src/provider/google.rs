@@ -151,6 +151,12 @@ impl State {
 }
 
 impl GoogleLanguageModelProvider {
+    pub(crate) fn use_account_key(&self, variable: language_model::EnvVar, cx: &mut App) {
+        self.state.update(cx, |state, cx| {
+            state.api_key_state = language_model::ApiKeyState::new(Self::api_url(cx), variable);
+        });
+    }
+
     pub fn new(
         http_client: Arc<dyn HttpClient>,
         credentials_provider: Arc<dyn CredentialsProvider>,
@@ -329,6 +335,22 @@ impl LanguageModelProvider for GoogleLanguageModelProvider {
             .values()
             .map(language_model)
             .collect()
+    }
+
+    fn supports_quota(&self, _: &App) -> bool {
+        true
+    }
+
+    fn quota_view(
+        &self,
+        _model: &language_model::LanguageModelId,
+        cx: &mut App,
+    ) -> Option<gpui::AnyView> {
+        Some(super::quota::dashboard(
+            "Google AI Studio",
+            "https://aistudio.google.com/rate-limit",
+            cx,
+        ))
     }
 
     fn is_authenticated(&self, cx: &App) -> bool {

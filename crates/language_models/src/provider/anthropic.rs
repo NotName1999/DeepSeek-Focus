@@ -38,6 +38,7 @@ pub struct AnthropicSettings {
 pub struct AnthropicLanguageModelProvider {
     http_client: Arc<dyn HttpClient>,
     state: Entity<State>,
+    limits: super::quota::Limits,
     request_limiters: ModelRateLimiters,
 }
 
@@ -148,6 +149,12 @@ impl State {
 }
 
 impl AnthropicLanguageModelProvider {
+    pub(crate) fn use_account_key(&self, variable: language_model::EnvVar, cx: &mut App) {
+        self.state.update(cx, |state, cx| {
+            state.api_key_state = language_model::ApiKeyState::new(Self::api_url(cx), variable);
+        });
+    }
+
     pub fn new(
         http_client: Arc<dyn HttpClient>,
         credentials_provider: Arc<dyn CredentialsProvider>,
@@ -188,6 +195,7 @@ impl AnthropicLanguageModelProvider {
         Self {
             http_client,
             state,
+            limits: super::quota::Limits::default(),
             request_limiters: ModelRateLimiters::default(),
         }
     }
@@ -252,6 +260,9 @@ impl AnthropicLanguageModelProvider {
                 .clone();
             (state.api_key_state.key(&api_url), api_url, extra_headers)
         });
+        let http_client = self
+            .limits
+            .track(http_client, &request.model, api_key.as_ref());
 
         let beta_headers = config.beta_headers();
 
@@ -338,6 +349,33 @@ impl LanguageModelProvider for AnthropicLanguageModelProvider {
             .into_values()
             .map(|model| language_model(&model))
             .collect()
+    }
+
+    fn supports_quota(&self, _: &App) -> bool {
+        true
+    }
+
+    fn quota_fraction_left(
+        &self,
+        model: &language_model::LanguageModelId,
+        cx: &mut App,
+    ) -> Option<f32> {
+        if !self.is_authenticated(cx) {
+            return None;
+        }
+        let state = self.state.read(cx);
+        let key = state.api_key_state.key(&Self::api_url(cx))?;
+        self.limits.fraction_left(model.0.as_str(), Some(&key))
+    }
+
+    fn quota_view(
+        &self,
+        model: &language_model::LanguageModelId,
+        cx: &mut App,
+    ) -> Option<gpui::AnyView> {
+        let state = self.state.read(cx);
+        let key = state.api_key_state.key(&Self::api_url(cx))?;
+        Some(self.limits.view(model.0.as_str(), Some(key), cx))
     }
 
     fn is_authenticated(&self, cx: &App) -> bool {

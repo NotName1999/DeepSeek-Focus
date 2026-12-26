@@ -46,6 +46,7 @@ impl RenderOnce for ModelSelectorHeader {
 pub struct ModelSelectorListItem {
     index: usize,
     title: SharedString,
+    provider: Option<SharedString>,
     icon: Option<ModelIcon>,
     is_selected: bool,
     is_focused: bool,
@@ -62,6 +63,7 @@ impl ModelSelectorListItem {
         Self {
             index,
             title: title.into(),
+            provider: None,
             icon: None,
             is_selected: false,
             is_focused: false,
@@ -72,6 +74,11 @@ impl ModelSelectorListItem {
             cost_info: None,
             context_limits: None,
         }
+    }
+
+    pub fn provider(mut self, provider: Option<SharedString>) -> Self {
+        self.provider = provider;
+        self
     }
 
     pub fn icon(mut self, icon: IconName) -> Self {
@@ -176,9 +183,21 @@ impl RenderOnce for ModelSelectorListItem {
                         )
                     })
                     .child(
-                        Label::new(self.title)
-                            .when(is_disabled, |this| this.color(Color::Disabled))
-                            .truncate(),
+                        v_flex()
+                            .min_w_0()
+                            .child(
+                                Label::new(self.title)
+                                    .when(is_disabled, |this| this.color(Color::Disabled))
+                                    .truncate(),
+                            )
+                            .when_some(self.provider, |column, provider| {
+                                column.child(
+                                    Label::new(provider)
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Muted)
+                                        .truncate(),
+                                )
+                            }),
                     )
                     .when(self.is_latest, |parent| parent.child(Chip::new("Latest")))
                     .when_some(self.context_limits, |row, limits| {
@@ -255,9 +274,12 @@ pub struct ModelSelectorFooter {
 }
 
 impl ModelSelectorFooter {
-    pub fn new(action: Box<dyn Action>, focus_handle: FocusHandle) -> Self {
+    pub fn new(focus_handle: FocusHandle) -> Self {
         Self {
-            action,
+            action: Box::new(zed_actions::OpenSettingsAt {
+                path: "llm_providers".into(),
+                target: None,
+            }),
             focus_handle,
         }
     }
@@ -274,7 +296,7 @@ impl RenderOnce for ModelSelectorFooter {
             .border_t_1()
             .border_color(cx.theme().colors().border_variant)
             .child(
-                Button::new("configure", "Configure")
+                Button::new("configure", "Sign In & Manage Providers")
                     .full_width()
                     .style(ButtonStyle::Outlined)
                     .key_binding(
@@ -290,14 +312,21 @@ impl RenderOnce for ModelSelectorFooter {
 
 #[derive(IntoElement)]
 pub struct ModelSelectorTooltip {
+    model: Option<SharedString>,
     show_cycle_row: bool,
 }
 
 impl ModelSelectorTooltip {
     pub fn new() -> Self {
         Self {
+            model: None,
             show_cycle_row: true,
         }
+    }
+
+    pub fn model(mut self, model: Option<SharedString>) -> Self {
+        self.model = model;
+        self
     }
 
     pub fn show_cycle_row(mut self, show: bool) -> Self {
@@ -310,6 +339,9 @@ impl RenderOnce for ModelSelectorTooltip {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         v_flex()
             .gap_1()
+            .when_some(self.model, |column, model| {
+                column.child(Label::new(model).color(Color::Accent))
+            })
             .child(
                 h_flex()
                     .gap_2()

@@ -962,7 +962,12 @@ impl ThreadView {
         }));
 
         let has_slash_completions = session_capabilities.read().has_slash_completions();
-        let placeholder = placeholder_text(agent_display_name.as_ref(), has_slash_completions, cx);
+        let placeholder = placeholder_text(
+            agent_display_name.as_ref(),
+            has_slash_completions,
+            &project,
+            cx,
+        );
 
         let mut should_auto_submit = false;
         let mut show_external_source_prompt_warning = false;
@@ -5885,14 +5890,20 @@ impl ThreadView {
         )
     }
 
-    fn render_quota(&self, cx: &App) -> Option<impl IntoElement + use<>> {
+    fn render_quota(&self, cx: &mut App) -> Option<impl IntoElement + use<>> {
         let thread = self.as_native_thread(cx)?;
         let model = thread.read(cx).model()?;
-        if model.provider_id != language_model::VNC_PROVIDER_ID {
+        let provider = LanguageModelRegistry::read_global(cx).provider(&model.provider_id)?;
+        if !provider.supports_quota(cx) {
             return None;
         }
-        let provider = LanguageModelRegistry::read_global(cx).provider(&model.provider_id)?;
         let model = model.id.clone();
+        let remaining = provider.quota_fraction_left(&model, cx);
+        let label = match remaining {
+            Some(left) if left > 0. && left < 0.01 => "<1%".to_string(),
+            Some(left) => format!("{:.0}%", left * 100.),
+            None => "Quota".to_string(),
+        };
         Some(
             h_flex()
                 .flex_none()
@@ -5900,10 +5911,23 @@ impl ThreadView {
                 .child(
                     PopoverMenu::new("model-quota")
                         .trigger_with_tooltip(
-                            Button::new("check-quota", "Quota")
+                            Button::new("check-quota", label)
+                                .color(remaining.map(|left| {
+                                    if left <= 0. {
+                                        Color::Error
+                                    } else if left <= 0.2 {
+                                        Color::Warning
+                                    } else {
+                                        Color::Accent
+                                    }
+                                }))
                                 .start_icon(Icon::new(IconName::QuotaGauge).size(IconSize::Small))
                                 .label_size(LabelSize::Small),
-                            Tooltip::text("Check spending and limits for this model and account"),
+                            Tooltip::text(if remaining.is_some() {
+                                "Lowest reported quota remaining - Click for details"
+                            } else {
+                                "View available usage, balances and limits"
+                            }),
                         )
                         .anchor(gpui::Anchor::BottomRight)
                         .offset(gpui::point(px(0.), px(-5.)))
@@ -5983,6 +6007,10 @@ impl ThreadView {
         }
 
         let focus_handle = self.message_editor.focus_handle(cx);
+        let has_project = self
+            .project
+            .upgrade()
+            .is_some_and(|project| project.read(cx).visible_worktrees(cx).next().is_some());
         let editor_bg_color = cx.theme().colors().editor_background;
         let video_skin = workspace::video_skin::installed(cx);
         let light = cx.theme().appearance == theme::Appearance::Light;
@@ -6133,7 +6161,7 @@ impl ThreadView {
                             .children(discard_draft_button)
                             .children(self.render_token_usage(cx))
                             .children(self.render_thread_only_indicator(cx))
-                            .when(!video_skin, |this| {
+                            .when(!video_skin && has_project, |this| {
                                 this.children(self.profile_selector.clone())
                                     .children(self.render_permissions(cx))
                             })
@@ -6201,11 +6229,30 @@ impl ThreadView {
                             .min_w_0()
                             .flex_wrap()
                             .gap_2()
-                            .child(self.render_workspace_picker(cx))
-                            .children(self.profile_selector.clone())
-                            .children(self.render_permissions(cx))
-                            .children(self.mode_selector.clone())
-                            .children(mode_control),
+                            .when(has_project, |row| {
+                                row.child(self.render_workspace_picker(cx))
+                                    .children(self.profile_selector.clone())
+                                    .children(self.render_permissions(cx))
+                                    .children(self.mode_selector.clone())
+                                    .children(mode_control)
+                            })
+                            .when(!has_project, |row| {
+                                row.child(
+                                    Label::new("Chat only")
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted),
+                                )
+                                .child(
+                                    Button::new("open-project-from-chat", "Open Project")
+                                        .style(ButtonStyle::Outlined)
+                                        .on_click(|_, window, cx| {
+                                            window.dispatch_action(
+                                                Box::new(workspace::Open::default()),
+                                                cx,
+                                            )
+                                        }),
+                                )
+                            }),
                     )
                     .child(composer),
             )

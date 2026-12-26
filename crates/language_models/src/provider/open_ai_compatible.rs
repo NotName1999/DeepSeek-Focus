@@ -51,10 +51,18 @@ pub struct OpenAiCompatibleLanguageModelProvider {
     name: LanguageModelProviderName,
     http_client: Arc<dyn HttpClient>,
     state: Entity<State>,
+    limits: super::quota::Limits,
     request_limiters: ModelRateLimiters,
 }
 
 impl OpenAiCompatibleLanguageModelProvider {
+    pub(crate) fn use_account_key(&self, variable: language_model::EnvVar, cx: &mut App) {
+        self.state.update(cx, |state, _cx| {
+            state.api_key_state =
+                language_model::ApiKeyState::new(state.settings.api_url.clone().into(), variable);
+        });
+    }
+
     pub fn new(
         id: Arc<str>,
         http_client: Arc<dyn HttpClient>,
@@ -77,6 +85,7 @@ impl OpenAiCompatibleLanguageModelProvider {
             name: id.into(),
             http_client,
             state,
+            limits: super::quota::Limits::default(),
             request_limiters: ModelRateLimiters::default(),
         }
     }
@@ -155,6 +164,9 @@ impl OpenAiCompatibleLanguageModelProvider {
                 state.settings.custom_headers.clone(),
             )
         });
+        let http_client = self
+            .limits
+            .track(http_client, &request.model, api_key.as_ref());
 
         let provider = self.name.clone();
         let future = request_limiter.stream(async move {
@@ -200,6 +212,9 @@ impl OpenAiCompatibleLanguageModelProvider {
                 state.settings.custom_headers.clone(),
             )
         });
+        let http_client = self
+            .limits
+            .track(http_client, &request.model, api_key.as_ref());
 
         let provider = self.name.clone();
         let future = request_limiter.stream(async move {
@@ -258,6 +273,33 @@ impl LanguageModelProvider for OpenAiCompatibleLanguageModelProvider {
             .iter()
             .map(|model| self.language_model(model))
             .collect()
+    }
+
+    fn supports_quota(&self, _: &App) -> bool {
+        true
+    }
+
+    fn quota_fraction_left(
+        &self,
+        model: &language_model::LanguageModelId,
+        cx: &mut App,
+    ) -> Option<f32> {
+        if !self.is_authenticated(cx) {
+            return None;
+        }
+        let state = self.state.read(cx);
+        let key = state.api_key_state.key(&state.settings.api_url)?;
+        self.limits.fraction_left(model.0.as_str(), Some(&key))
+    }
+
+    fn quota_view(
+        &self,
+        model: &language_model::LanguageModelId,
+        cx: &mut App,
+    ) -> Option<gpui::AnyView> {
+        let state = self.state.read(cx);
+        let key = state.api_key_state.key(&state.settings.api_url)?;
+        Some(self.limits.view(model.0.as_str(), Some(key), cx))
     }
 
     fn is_authenticated(&self, cx: &App) -> bool {

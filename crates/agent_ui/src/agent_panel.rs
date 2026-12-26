@@ -1702,7 +1702,7 @@ impl AgentPanel {
     }
 
     pub fn selected_agent(&self, cx: &App) -> Agent {
-        if self.project.read(cx).is_via_collab() {
+        if !self.has_open_project(cx) || self.project.read(cx).is_via_collab() {
             Agent::NativeAgent
         } else {
             self.selected_agent.clone()
@@ -1827,10 +1827,6 @@ impl AgentPanel {
     }
 
     pub fn new_thread(&mut self, _action: &NewThread, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.has_open_project(cx) {
-            return;
-        }
-
         self.new_thread_with_workspace(None, window, cx);
     }
 
@@ -1854,10 +1850,6 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.has_open_project(cx) {
-            return;
-        }
-
         self.set_last_created_entry_kind_from_user_action(AgentPanelEntryKind::Thread, cx);
 
         if let Some(draft) = self.draft_thread.clone() {
@@ -2048,7 +2040,9 @@ impl AgentPanel {
     /// right away, if the panel is already showing the empty new-thread
     /// draft).
     pub fn select_agent(&mut self, agent: Agent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.project.read(cx).is_via_collab() && !agent.is_native() {
+        if (!self.has_open_project(cx) || self.project.read(cx).is_via_collab())
+            && !agent.is_native()
+        {
             return;
         }
 
@@ -2107,8 +2101,7 @@ impl AgentPanel {
     }
 
     pub fn should_create_terminal_for_new_entry(&self, cx: &App) -> bool {
-        self.last_created_entry_kind == AgentPanelEntryKind::Terminal
-            && self.project.read(cx).supports_terminal(cx)
+        self.last_created_entry_kind == AgentPanelEntryKind::Terminal && self.supports_terminal(cx)
     }
 
     fn set_last_created_entry_kind_from_user_action(
@@ -3032,10 +3025,6 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.has_open_project(cx) {
-            return;
-        }
-
         let draft = self.ensure_draft(source, window, cx);
         if let BaseView::AgentThread { conversation_view } = &self.base_view {
             if conversation_view.entity_id() == draft.entity_id() {
@@ -3578,11 +3567,10 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if resume_thread_id.is_none() && !self.has_open_project(cx) {
+        let agent = agent_choice.unwrap_or_else(|| self.selected_agent(cx));
+        if !self.has_open_project(cx) && !agent.is_native() {
             return;
         }
-
-        let agent = agent_choice.unwrap_or_else(|| self.selected_agent(cx));
         let thread = self.create_agent_thread_with_server(
             agent,
             None,
@@ -4211,7 +4199,11 @@ impl AgentPanel {
     }
 
     fn update_thread_work_dirs(&self, cx: &mut Context<Self>) {
-        let new_work_dirs = self.project.read(cx).default_path_list(cx);
+        let new_work_dirs = if self.has_open_project(cx) {
+            self.project.read(cx).default_path_list(cx)
+        } else {
+            PathList::default()
+        };
         let new_worktree_paths = self.project.read(cx).worktree_paths(cx);
 
         if let Some(conversation_view) = self.active_conversation_view() {
@@ -4673,7 +4665,11 @@ impl AgentPanel {
         let workspace = self.workspace.clone();
         let project = self.project.clone();
 
-        self.set_selected_agent_and_persist(agent.clone(), cx);
+        if self.has_open_project(cx) {
+            self.set_selected_agent_and_persist(agent.clone(), cx);
+        } else {
+            self.selected_agent = agent.clone();
+        }
 
         let server = server_override
             .unwrap_or_else(|| agent.server(self.fs.clone(), self.thread_store.clone()));
@@ -5172,7 +5168,7 @@ impl Panel for AgentPanel {
 
 impl AgentPanel {
     fn ensure_thread_initialized(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.base_view, BaseView::Uninitialized) {
+        if self.has_open_project(cx) && matches!(self.base_view, BaseView::Uninitialized) {
             if self.pending_terminal_spawn.is_some() {
                 return;
             }
@@ -5936,6 +5932,26 @@ impl AgentPanel {
             })
     }
 
+    fn account_button(cx: &App) -> Button {
+        let connected = LanguageModelRegistry::read_global(cx).has_authenticated_provider(cx);
+        Self::sign_in_button(if connected { "Accounts" } else { "Sign In" })
+    }
+
+    fn sign_in_button(label: &'static str) -> Button {
+        Button::new("focus-sign-in", label)
+            .style(ButtonStyle::Outlined)
+            .start_icon(Icon::new(IconName::AiDeepSeek).color(Color::Accent))
+            .on_click(|_, window, cx| {
+                window.dispatch_action(
+                    Box::new(zed_actions::OpenSettingsAt {
+                        path: "llm_providers".into(),
+                        target: None,
+                    }),
+                    cx,
+                );
+            })
+    }
+
     fn render_no_project_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let focus_handle = self.focus_handle(cx);
 
@@ -5996,19 +6012,38 @@ impl AgentPanel {
                         .p(px(16.))
                         .gap_3()
                         .child(
-                            Label::new("Open a project to chat with the Agent.")
-                                .color(Color::Muted),
+                            h_flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .justify_between()
+                                .child(
+                                    Label::new(
+                                        "Ask a question or open a project to work with files.",
+                                    )
+                                    .color(Color::Muted),
+                                )
+                                .child(Self::account_button(cx)),
                         )
                         .child(
                             h_flex()
                                 .gap_2()
                                 .flex_wrap()
+                                .child(
+                                    Button::new("chat-without-project", "Chat without project")
+                                        .start_icon(
+                                            Icon::new(IconName::AiDeepSeek).size(IconSize::Small),
+                                        )
+                                        .style(ButtonStyle::Filled)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.new_thread(&NewThread, window, cx);
+                                        })),
+                                )
                                 .child(action_button(
                                     "open-project",
                                     "Open Project",
                                     IconName::FolderOpen,
                                     Box::new(workspace::Open::default()),
-                                    true,
+                                    false,
                                 ))
                                 .child(action_button(
                                     "recent-projects",
@@ -6351,10 +6386,14 @@ impl AgentPanel {
             .justify_between();
 
         let empty_thread_title = matches!(mode, ToolbarMode::EmptyThread).then(|| {
-            Label::new(format!("New {} Thread", selected_agent_label))
-                .color(Color::Muted)
-                .truncate()
-                .into_any_element()
+            Label::new(if can_create_entries {
+                format!("New {} Thread", selected_agent_label)
+            } else {
+                "New Chat".to_owned()
+            })
+            .color(Color::Muted)
+            .truncate()
+            .into_any_element()
         });
 
         let toolbar_content = {
@@ -6406,6 +6445,9 @@ impl AgentPanel {
                         .h_full()
                         .flex_none()
                         .gap_1()
+                        .when(!show_setup || !self.setup_expanded, |this| {
+                            this.child(Self::account_button(cx).label_size(LabelSize::Small))
+                        })
                         .when(show_setup, |this| {
                             this.child(
                                 Button::new(
@@ -6425,8 +6467,20 @@ impl AgentPanel {
                                 )),
                             )
                         })
-                        .children(sandbox_status)
+                        .when(can_create_entries, |row| row.children(sandbox_status))
                         .when(can_create_entries, |this| this.child(new_thread_menu))
+                        .when(
+                            !can_create_entries && self.active_conversation_view().is_some(),
+                            |row| {
+                                row.child(
+                                    IconButton::new("new-chat", IconName::Plus)
+                                        .tooltip(Tooltip::text("New chat"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.new_thread(&NewThread, window, cx)
+                                        })),
+                                )
+                            },
+                        )
                         .child(full_screen_button)
                         .child(self.render_panel_options_menu(window, cx)),
                 )
@@ -6482,19 +6536,7 @@ impl AgentPanel {
                         .child(Label::new("DeepSeek Focus")),
                 )
                 .children(self.vnc_account.clone())
-                .child(
-                    Button::new("configure-providers", "LLM Providers").on_click(
-                        |_, window, cx| {
-                            window.dispatch_action(
-                                Box::new(zed_actions::OpenSettingsAt {
-                                    path: "llm_providers".into(),
-                                    target: None,
-                                }),
-                                cx,
-                            );
-                        },
-                    ),
-                ),
+                .child(Self::sign_in_button("All Sign-In Options")),
         )
     }
 
@@ -6779,9 +6821,10 @@ impl Render for AgentPanel {
                     })
                 }
             }))
-            .when(!compact || self.has_open_project(cx), |parent| {
-                parent.child(self.render_toolbar(onboarding && compact, window, cx))
-            })
+            .when(
+                !compact || self.has_open_project(cx) || self.active_conversation_view().is_some(),
+                |parent| parent.child(self.render_toolbar(onboarding && compact, window, cx)),
+            )
             .when(onboarding && (!compact || self.setup_expanded), |parent| {
                 parent.child(
                     div()
@@ -9533,14 +9576,14 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_empty_workspace_does_not_create_agent_entries(cx: &mut TestAppContext) {
+    async fn test_empty_workspace_supports_native_chat_without_terminal(cx: &mut TestAppContext) {
         init_test(cx);
-        cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
-            language_model::LanguageModelRegistry::test(cx);
-        });
-
         let fs = FakeFs::new(cx.executor());
+        let provider = cx.update(|cx| {
+            agent::ThreadStore::init_global(cx);
+            <dyn fs::Fs>::set_global(fs.clone(), cx);
+            language_model::LanguageModelRegistry::test(cx)
+        });
         let project = Project::test(fs.clone(), [], cx).await;
         let multi_workspace =
             cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
@@ -9570,7 +9613,6 @@ mod tests {
 
         panel.update_in(cx, |panel, window, cx| {
             panel.new_thread(&NewThread, window, cx);
-            panel.activate_draft(true, AgentThreadSource::AgentPanel, window, cx);
             panel.new_external_agent_thread(
                 &NewExternalAgentThread {
                     agent: AgentId::new("external-agent"),
@@ -9582,19 +9624,45 @@ mod tests {
         cx.run_until_parked();
 
         panel.read_with(cx, |panel, cx| {
+            let chat = panel.active_conversation_view().expect("chat opened");
+            assert!(chat.read(cx).agent_key().is_native());
             assert!(
-                panel.active_conversation_view().is_none(),
-                "empty workspaces should not create agent threads"
+                chat.read(cx).root_thread_view().is_some(),
+                "chat editor ready"
             );
-            assert!(
-                panel.draft_thread.is_none(),
-                "empty workspaces should not create draft threads"
-            );
+            assert!(panel.draft_thread.is_some());
+            assert!(!panel.has_open_project(cx));
             assert!(
                 panel.terminals(cx).is_empty(),
                 "empty workspaces should not create agent panel terminals"
             );
         });
+
+        let view = panel.read_with(cx, |panel, cx| {
+            panel.active_thread_view(cx).expect("chat editor")
+        });
+        let model = provider.model("fake");
+        view.update_in(cx, |view, window, cx| {
+            view.message_editor.update(cx, |editor, cx| {
+                editor.set_text("What is two plus two?", window, cx);
+            });
+            view.send(window, cx);
+        });
+        cx.run_until_parked();
+        let request = provider
+            .pending_completions_for(&model)
+            .into_iter()
+            .find(|request| {
+                request
+                    .messages
+                    .iter()
+                    .any(|message| message.string_contents().contains("What is two plus two?"))
+            })
+            .expect("question delivered to the selected model");
+        assert!(request.tools.is_empty());
+        provider.send_text(&model, &request, "Four.");
+        provider.end_stream(&model, &request);
+        cx.run_until_parked();
 
         cx.update(|_, cx| {
             cx.update_flags(true, vec!["agent-panel-terminal".to_string()]);
@@ -9609,14 +9677,8 @@ mod tests {
                 panel.terminals(cx).is_empty(),
                 "empty workspaces should not create terminals after the terminal feature is enabled"
             );
-            assert_eq!(
-                panel
-                    .connection_store()
-                    .read(cx)
-                    .connection_status(&Agent::NativeAgent, cx),
-                crate::agent_connection_store::AgentConnectionStatus::Disconnected,
-                "empty workspace actions should not start the native agent connection"
-            );
+            assert!(panel.active_thread_view(cx).is_some());
+            assert!(!panel.has_open_project(cx));
         });
     }
 

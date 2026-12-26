@@ -1363,7 +1363,13 @@ impl ConversationView {
                 ),
             };
         }
-        let work_dirs = work_dirs.unwrap_or_else(|| project.read(cx).default_path_list(cx));
+        let work_dirs = if connection_key.is_native()
+            && project.read(cx).visible_worktrees(cx).next().is_none()
+        {
+            PathList::default()
+        } else {
+            work_dirs.unwrap_or_else(|| project.read(cx).default_path_list(cx))
+        };
 
         let (connection_entry, connect_result) =
             if let Some(ExistingSession::Active(thread)) = &existing_session {
@@ -2442,6 +2448,7 @@ impl ConversationView {
                         let new_placeholder = placeholder_text(
                             agent_display_name.as_ref(),
                             has_slash_completions,
+                            &self.project.downgrade(),
                             cx,
                         );
                         thread_view.message_editor.update(cx, |editor, cx| {
@@ -3996,7 +4003,18 @@ fn native_available_skills(
         .collect()
 }
 
-fn placeholder_text(agent_name: &str, has_commands: bool, cx: &App) -> String {
+fn placeholder_text(
+    agent_name: &str,
+    has_commands: bool,
+    project: &WeakEntity<Project>,
+    cx: &App,
+) -> String {
+    if project
+        .upgrade()
+        .is_some_and(|project| project.read(cx).visible_worktrees(cx).next().is_none())
+    {
+        return "Ask anything...".into();
+    }
     if workspace::video_skin::installed(cx) {
         "Ask the Agent about your project…".to_owned()
     } else if agent_name == agent::NATIVE_AGENT_NAME {
@@ -9041,6 +9059,16 @@ pub(crate) mod tests {
     async fn test_focus_placeholder_survives_commands_update(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update(workspace::video_skin::use_test_preferences);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/project", serde_json::json!({ "file.txt": "" }))
+            .await;
+        let project = Project::test(fs, [std::path::Path::new("/project")], cx).await;
+        cx.update(|cx| {
+            assert_eq!(
+                placeholder_text(agent::NATIVE_AGENT_NAME, false, &project.downgrade(), cx),
+                "Ask the Agent about your project…"
+            );
+        });
         let (conversation, cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
         add_to_workspace(conversation.clone(), cx);
@@ -9052,18 +9080,12 @@ pub(crate) mod tests {
         let placeholder = |cx: &mut VisualTestContext| {
             editor.update(cx, |editor, cx| editor.placeholder_text(cx))
         };
-        assert_eq!(
-            placeholder(cx).as_deref(),
-            Some("Ask the Agent about your project…")
-        );
+        assert_eq!(placeholder(cx).as_deref(), Some("Ask anything..."));
         thread.update(cx, |_, cx| {
             cx.emit(AcpThreadEvent::AvailableCommandsUpdated(Vec::new()));
         });
         cx.run_until_parked();
-        assert_eq!(
-            placeholder(cx).as_deref(),
-            Some("Ask the Agent about your project…")
-        );
+        assert_eq!(placeholder(cx).as_deref(), Some("Ask anything..."));
     }
 
     #[gpui::test]

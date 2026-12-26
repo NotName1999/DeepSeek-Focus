@@ -21,6 +21,7 @@ pub struct CopilotChatLanguageModelProvider {
 }
 
 pub struct State {
+    quota_panel: Option<Entity<super::quota::QuotaPanel>>,
     _copilot_chat_subscription: Option<Subscription>,
     _settings_subscription: Subscription,
 }
@@ -34,11 +35,29 @@ impl State {
 }
 
 impl CopilotChatLanguageModelProvider {
+    fn quota_panel(&self, cx: &mut App) -> Option<Entity<super::quota::QuotaPanel>> {
+        if !self.is_authenticated(cx) || !self.supports_quota(cx) {
+            return None;
+        }
+        if let Some(panel) = &self.state.read(cx).quota_panel {
+            return Some(panel.clone());
+        }
+        let panel = super::quota::copilot(cx);
+        self.state
+            .update(cx, |state, _| state.quota_panel = Some(panel.clone()));
+        Some(panel)
+    }
+
     pub fn new(cx: &mut App) -> Self {
         let state = cx.new(|cx| {
-            let copilot_chat_subscription = CopilotChat::global(cx)
-                .map(|copilot_chat| cx.observe(&copilot_chat, |_, _, cx| cx.notify()));
+            let copilot_chat_subscription = CopilotChat::global(cx).map(|copilot_chat| {
+                cx.observe(&copilot_chat, |state: &mut State, _, cx| {
+                    state.quota_panel = None;
+                    cx.notify();
+                })
+            });
             State {
+                quota_panel: None,
                 _copilot_chat_subscription: copilot_chat_subscription,
                 _settings_subscription: cx.observe_global::<SettingsStore>(|_, cx| {
                     if let Some(copilot_chat) = CopilotChat::global(cx) {
@@ -123,6 +142,27 @@ impl LanguageModelProvider for CopilotChatLanguageModelProvider {
             return Vec::new();
         };
         models.iter().map(language_model).collect()
+    }
+
+    fn supports_quota(&self, cx: &App) -> bool {
+        CopilotChat::global(cx).is_some_and(|chat| chat.read(cx).supports_quota())
+    }
+
+    fn quota_fraction_left(
+        &self,
+        _model: &language_model::LanguageModelId,
+        cx: &mut App,
+    ) -> Option<f32> {
+        let panel = self.quota_panel(cx)?;
+        super::quota::QuotaPanel::fraction_left(&panel, cx)
+    }
+
+    fn quota_view(
+        &self,
+        _model: &language_model::LanguageModelId,
+        cx: &mut App,
+    ) -> Option<gpui::AnyView> {
+        Some(self.quota_panel(cx)?.into())
     }
 
     fn is_authenticated(&self, cx: &App) -> bool {

@@ -73,6 +73,20 @@ struct CodexCredentials {
 }
 
 impl CodexCredentials {
+    fn same_membership(&self, other: &Self) -> bool {
+        let different_users = self
+            .email
+            .as_deref()
+            .zip(other.email.as_deref())
+            .is_some_and(|(a, b)| !a.eq_ignore_ascii_case(b));
+        let different_workspaces = self
+            .account_id
+            .as_deref()
+            .zip(other.account_id.as_deref())
+            .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && a != b);
+        !different_users && !different_workspaces
+    }
+
     fn is_expired(&self) -> bool {
         let now = now_ms();
         now + TOKEN_REFRESH_BUFFER_MS >= self.expires_at_ms
@@ -85,7 +99,86 @@ enum SignInState {
     PersistingCredentials { _task: Task<Result<()>> },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceSlot {
+    Primary,
+    Secondary,
+    Additional(u64),
+}
+
+impl WorkspaceSlot {
+    pub fn provider_id(self) -> LanguageModelProviderId {
+        match self {
+            Self::Primary => PROVIDER_ID,
+            Self::Secondary => LanguageModelProviderId::new("openai-subscribed-2"),
+            Self::Additional(id) => {
+                LanguageModelProviderId(format!("focus-account-{id:016x}").into())
+            }
+        }
+    }
+
+    pub fn name(self) -> LanguageModelProviderName {
+        match self {
+            Self::Primary => LanguageModelProviderName::new("ChatGPT 1"),
+            Self::Secondary => LanguageModelProviderName::new("ChatGPT 2"),
+            Self::Additional(_) => LanguageModelProviderName::new("ChatGPT"),
+        }
+    }
+
+    fn credentials_key(self) -> String {
+        match self {
+            Self::Primary => CREDENTIALS_KEY.into(),
+            Self::Secondary => "https://chatgpt.com/backend-api/codex/workspace-2".into(),
+            Self::Additional(id) => format!("{CREDENTIALS_KEY}/account-{id:016x}"),
+        }
+    }
+}
+
+enum AccountRequest {
+    Usage,
+    Workspaces,
+}
+
+fn workspace_name(body: &serde_json::Value, id: &str) -> Option<SharedString> {
+    if id.is_empty() || id == "default" {
+        return None;
+    }
+    let accounts = body.get("accounts")?;
+    let account = match accounts {
+        serde_json::Value::Array(entries) => entries
+            .iter()
+            .find(|entry| entry["id"].as_str() == Some(id))?,
+        serde_json::Value::Object(entries) => {
+            let entry = entries.get(id)?;
+            let account = entry.get("account").unwrap_or(entry);
+            if account
+                .get("account_id")
+                .or_else(|| account.get("id"))
+                .is_some_and(|value| value.as_str() != Some(id))
+            {
+                return None;
+            }
+            account
+        }
+        _ => return None,
+    };
+    if account["is_deactivated"] == true {
+        return None;
+    }
+    let name = account
+        .get("name")?
+        .as_str()?
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!name.is_empty() && !name.chars().any(char::is_control)).then(|| SharedString::from(name))
+}
+
 pub struct State {
+    slot: WorkspaceSlot,
+    other_workspaces: Vec<WeakEntity<State>>,
+    workspace_name: Option<SharedString>,
+    workspace_lookup: Option<Task<()>>,
     credentials: Option<CodexCredentials>,
     sign_in_state: SignInState,
     refresh_task: Option<Shared<Task<Result<CodexCredentials, Arc<anyhow::Error>>>>>,
@@ -127,13 +220,27 @@ impl State {
         credentials_provider: Arc<dyn CredentialsProvider>,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::for_workspace(
+            WorkspaceSlot::Primary,
+            http_client,
+            credentials_provider,
+            cx,
+        )
+    }
+
+    pub fn for_workspace(
+        slot: WorkspaceSlot,
+        http_client: Arc<dyn HttpClient>,
+        credentials_provider: Arc<dyn CredentialsProvider>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let load_task = cx
             .spawn({
                 let credentials_provider = credentials_provider.clone();
                 async move |this, cx| {
                     let result = language_model::read_credentials(
                         credentials_provider.as_ref(),
-                        CREDENTIALS_KEY,
+                        &slot.credentials_key(),
                         cx,
                     )
                     .await;
@@ -165,7 +272,7 @@ impl State {
                         }
                         state
                             .is_authenticated()
-                            .then(|| state.refresh_model_catalog(cx))
+                            .then(|| state.refresh_session(cx))
                     })?;
                     if let Some(refresh_models_task) = refresh_models_task {
                         wait_for_model_catalog(refresh_models_task, cx).await;
@@ -180,6 +287,10 @@ impl State {
             .shared();
 
         Self {
+            slot,
+            other_workspaces: Vec::new(),
+            workspace_name: None,
+            workspace_lookup: None,
             credentials: None,
             sign_in_state: SignInState::Idle,
             refresh_task: None,
@@ -197,6 +308,116 @@ impl State {
 
     pub fn is_authenticated(&self) -> bool {
         self.credentials.is_some()
+    }
+
+    pub fn link_workspace(&mut self, other: &Entity<State>) {
+        self.other_workspaces.push(other.downgrade());
+    }
+
+    pub fn workspace_id(&self) -> Option<&str> {
+        self.credentials
+            .as_ref()?
+            .account_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+    }
+
+    pub fn workspace_name(&self) -> Option<SharedString> {
+        self.workspace_name.clone()
+    }
+
+    fn refresh_session(&mut self, cx: &mut Context<Self>) -> Task<Result<(), Arc<anyhow::Error>>> {
+        self.workspace_name = None;
+        if let Some(id) = self.workspace_id().map(str::to_owned) {
+            let generation = self.auth_generation;
+            let request = self.fetch_account_data(AccountRequest::Workspaces, cx);
+            self.workspace_lookup = Some(cx.spawn(async move |this, cx| {
+                let name = match request.await {
+                    Ok(body) => workspace_name(&body, &id),
+                    Err(error) => {
+                        log::debug!("ChatGPT workspace lookup unavailable: {error}");
+                        None
+                    }
+                };
+                if let Err(error) = this.update(cx, |state, cx| {
+                    if state.auth_generation == generation
+                        && state.workspace_id() == Some(id.as_str())
+                    {
+                        state.workspace_name = name;
+                        cx.notify();
+                        cx.refresh_windows();
+                    }
+                }) {
+                    log::debug!("ChatGPT workspace closed: {error}");
+                }
+            }));
+        }
+        self.refresh_model_catalog(cx)
+    }
+
+    pub fn auth_generation(&self) -> u64 {
+        self.auth_generation
+    }
+
+    pub fn fetch_usage(&self, cx: &mut Context<Self>) -> Task<Result<serde_json::Value>> {
+        self.fetch_account_data(AccountRequest::Usage, cx)
+    }
+
+    fn fetch_account_data(
+        &self,
+        kind: AccountRequest,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<serde_json::Value>> {
+        use futures::AsyncReadExt as _;
+        use http_client::{HttpRequestExt as _, RedirectPolicy};
+        let client = self.http_client.clone();
+        let generation = self.auth_generation;
+        cx.spawn(async move |this, cx| {
+            let credentials = get_fresh_credentials(&this, &client, cx)
+                .await
+                .map_err(|_| anyhow!("Could not refresh the ChatGPT session."))?;
+            anyhow::ensure!(
+                this.read_with(cx, |state, _| state.auth_generation == generation)?,
+                "ChatGPT account changed."
+            );
+            let mut authorization =
+                HeaderValue::from_str(&format!("Bearer {}", credentials.access_token))?;
+            authorization.set_sensitive(true);
+            let request = HttpRequest::builder()
+                .method(Method::GET)
+                .uri(match kind {
+                    AccountRequest::Usage => "https://chatgpt.com/backend-api/wham/usage",
+                    AccountRequest::Workspaces => {
+                        "https://chatgpt.com/backend-api/wham/accounts/check"
+                    }
+                })
+                .header("Accept", "application/json")
+                .header("Authorization", authorization)
+                .extra_headers(&codex_extra_headers(&credentials, None))
+                .follow_redirects(RedirectPolicy::NoFollow)
+                .timeout(Duration::from_secs(15))
+                .body(AsyncBody::default())?;
+            let response = client
+                .send(request)
+                .await
+                .map_err(|_| anyhow!("Could not reach ChatGPT."))?;
+            anyhow::ensure!(
+                response.status().is_success(),
+                "ChatGPT account data unavailable (HTTP {}).",
+                response.status().as_u16()
+            );
+            let mut bytes = Vec::new();
+            response
+                .into_body()
+                .take(1024 * 1024)
+                .read_to_end(&mut bytes)
+                .await?;
+            anyhow::ensure!(
+                this.read_with(cx, |state, _| state.auth_generation == generation)?,
+                "ChatGPT account changed."
+            );
+            serde_json::from_slice(&bytes).context("Invalid ChatGPT account response.")
+        })
     }
 
     pub fn email(&self) -> Option<&str> {
@@ -325,22 +546,72 @@ impl State {
     }
 
     fn reset_model_catalog(&mut self) {
+        self.workspace_lookup = None;
+        self.workspace_name = None;
         self.model_catalog_generation = self.model_catalog_generation.wrapping_add(1);
         self.available_models = ChatGptModel::all();
         self.last_model_catalog_error = None;
     }
 
+    pub fn has_other_session(&self, cx: &gpui::App) -> bool {
+        self.other_workspaces
+            .iter()
+            .filter_map(|peer| peer.upgrade())
+            .any(|peer| peer.read(cx).is_authenticated())
+    }
+
+    pub fn sign_in_to_workspace(&mut self, cx: &mut Context<Self>) {
+        let current_workspace = self
+            .other_workspaces
+            .iter()
+            .filter_map(|peer| peer.upgrade())
+            .find_map(|peer| peer.read(cx).workspace_id().map(str::to_owned));
+        self.start_sign_in(current_workspace, cx);
+    }
+
     /// Starts the browser-based OAuth sign-in flow. No-op while a sign-in is
     /// already in progress; observe the entity to react to the outcome.
     pub fn sign_in(&mut self, cx: &mut Context<Self>) {
-        if self.is_signing_in() {
+        self.start_sign_in(None, cx);
+    }
+
+    fn start_sign_in(&mut self, current_workspace: Option<String>, cx: &mut Context<Self>) {
+        if self.is_signing_in() || self.is_authenticated() || self.load_task.is_some() {
             return;
         }
-
+        let others = self.other_workspaces.clone();
+        if others
+            .iter()
+            .filter_map(|peer| peer.upgrade())
+            .any(|state| {
+                let state = state.read(cx);
+                state.is_signing_in() || state.load_task.is_some()
+            })
+        {
+            self.last_auth_error =
+                Some("Wait for other ChatGPT sessions to finish connecting.".into());
+            cx.notify();
+            return;
+        }
+        let credentials_key = self.slot.credentials_key();
         let http_client = self.http_client.clone();
         let task = cx.spawn(async move |this, cx| {
-            match do_oauth_flow(http_client, cx).await {
+            match do_oauth_flow(http_client, current_workspace.as_deref(), cx).await {
                 Ok(creds) => {
+                    let duplicate = cx.update(|cx| {
+                        others.iter().filter_map(|peer| peer.upgrade()).any(|other| {
+                            let state = other.read(cx);
+                            state.credentials.as_ref().is_some_and(|saved| saved.same_membership(&creds))
+                        })
+                    });
+                    if duplicate {
+                        this.update(cx, |state, cx| {
+                            state.last_auth_error = Some("Already connected. Choose a different workspace or account in the browser.".into());
+                            state.sign_in_state = SignInState::Idle;
+                            cx.notify();
+                        })?;
+                        return Ok(());
+                    }
                     this.update(cx, |state, cx| {
                         state.begin_persisting_credentials(cx);
                     })?;
@@ -350,7 +621,7 @@ impl State {
                             this.read_with(cx, |state, _| state.credentials_provider.clone())?;
                         let json = serde_json::to_vec(&creds)?;
                         credentials_provider
-                            .write_credentials(CREDENTIALS_KEY, "Bearer", &json, cx)
+                            .write_credentials(&credentials_key, "Bearer", &json, cx)
                             .await?;
                         anyhow::Ok(())
                     }
@@ -362,7 +633,7 @@ impl State {
                                 state.auth_generation = state.auth_generation.wrapping_add(1);
                                 state.credentials = Some(creds);
                                 state.last_auth_error = None;
-                                state.refresh_model_catalog(cx)
+                                state.refresh_session(cx)
                             })?;
                             wait_for_model_catalog(refresh_models_task, cx).await;
                             this.update(cx, |state, cx| {
@@ -421,10 +692,11 @@ impl State {
         self.reset_model_catalog();
         cx.notify();
 
+        let credentials_key = self.slot.credentials_key();
         let credentials_provider = self.credentials_provider.clone();
         cx.spawn(async move |_this, cx| {
             credentials_provider
-                .delete_credentials(CREDENTIALS_KEY, cx)
+                .delete_credentials(&credentials_key, cx)
                 .await
                 .context("Failed to delete ChatGPT subscription credentials from keychain")?;
             anyhow::Ok(())
@@ -563,6 +835,7 @@ impl ChatGptModel {
 }
 
 fn codex_responses_request(
+    provider_id: &LanguageModelProviderId,
     model: &ChatGptModel,
     mut request: LanguageModelRequest,
 ) -> Result<open_ai::responses::Request> {
@@ -581,7 +854,7 @@ fn codex_responses_request(
         model
             .supported_reasoning_efforts()
             .contains(&ReasoningEffort::None),
-        &PROVIDER_ID,
+        provider_id,
     )
 }
 
@@ -829,7 +1102,8 @@ pub fn compact(
     request: LanguageModelRequest,
     cx: &AsyncApp,
 ) -> BoxFuture<'static, Result<CompactionResult, LanguageModelCompletionError>> {
-    let mut responses_request = match codex_responses_request(model, request) {
+    let provider_id = state.read_with(cx, |state, _| state.slot.provider_id());
+    let mut responses_request = match codex_responses_request(&provider_id, model, request) {
         Ok(responses_request) => responses_request,
         Err(error) => return async move { Err(error.into()) }.boxed(),
     };
@@ -861,7 +1135,7 @@ pub fn compact(
                 .map_err(LanguageModelCompletionError::from)
             })
             .await?;
-        let mapper = OpenAiResponseEventMapper::new(PROVIDER_ID);
+        let mapper = OpenAiResponseEventMapper::new(provider_id);
         let mut event_stream = language_model::stream_in_background(
             mapper.map_stream(response_stream.boxed()).boxed(),
             cx.background_executor().clone(),
@@ -906,7 +1180,8 @@ pub fn stream_completion(
     request: LanguageModelRequest,
     cx: &AsyncApp,
 ) -> BoxFuture<'static, Result<LanguageModelCompletionStream, LanguageModelCompletionError>> {
-    let responses_request = match codex_responses_request(model, request) {
+    let provider_id = state.read_with(cx, |state, _| state.slot.provider_id());
+    let responses_request = match codex_responses_request(&provider_id, model, request) {
         Ok(responses_request) => responses_request,
         Err(error) => return async move { Err(error.into()) }.boxed(),
     };
@@ -939,7 +1214,7 @@ pub fn stream_completion(
     });
 
     async move {
-        let mapper = OpenAiResponseEventMapper::new(PROVIDER_ID);
+        let mapper = OpenAiResponseEventMapper::new(provider_id);
         Ok(language_model::stream_in_background(
             mapper.map_stream(future.await?.boxed()).boxed(),
             executor,
@@ -977,8 +1252,8 @@ async fn get_fresh_credentials(
     let refresh_token_value = creds.refresh_token.clone();
 
     // Capture the generation so we can detect sign-outs that happened during refresh.
-    let generation = state
-        .read_with(&*cx, |s, _| s.auth_generation)
+    let (generation, credentials_key) = state
+        .read_with(&*cx, |s, _| (s.auth_generation, s.slot.credentials_key()))
         .map_err(LanguageModelCompletionError::Other)?;
 
     let shared_task = cx
@@ -986,7 +1261,7 @@ async fn get_fresh_credentials(
             let result = refresh_token(&http_client_clone, &refresh_token_value).await;
 
             match result {
-                Ok(refreshed) => {
+                Ok(mut refreshed) => {
                     let persist_result: Result<CodexCredentials, Arc<anyhow::Error>> = async {
                         // Check if auth_generation changed (sign-out during refresh).
                         let current_generation = state_clone
@@ -998,6 +1273,16 @@ async fn get_fresh_credentials(
                             )));
                         }
 
+                        if let (Some(previous), Some(current)) =
+                            (&creds.account_id, &refreshed.account_id)
+                            && previous != current
+                        {
+                            return Err(Arc::new(anyhow!(
+                                "ChatGPT workspace changed during refresh. Please reconnect."
+                            )));
+                        }
+                        refreshed.account_id = refreshed.account_id.or(creds.account_id);
+                        refreshed.email = refreshed.email.or(creds.email);
                         let credentials_provider = state_clone
                             .read_with(&*cx, |s, _| s.credentials_provider.clone())
                             .map_err(|e| Arc::new(e))?;
@@ -1006,7 +1291,7 @@ async fn get_fresh_credentials(
                             serde_json::to_vec(&refreshed).map_err(|e| Arc::new(e.into()))?;
 
                         credentials_provider
-                            .write_credentials(CREDENTIALS_KEY, "Bearer", &json, &*cx)
+                            .write_credentials(&credentials_key, "Bearer", &json, &*cx)
                             .await
                             .map_err(|e| Arc::new(e))?;
 
@@ -1049,7 +1334,7 @@ async fn get_fresh_credentials(
                         state_clone.read_with(&*cx, |s, _| s.credentials_provider.clone())
                     {
                         credentials_provider
-                            .delete_credentials(CREDENTIALS_KEY, &*cx)
+                            .delete_credentials(&credentials_key, &*cx)
                             .await
                             .log_err();
                     }
@@ -1104,6 +1389,7 @@ const CODEX_CALLBACK_PATH: &str = "/auth/callback";
 
 async fn do_oauth_flow(
     http_client: Arc<dyn HttpClient>,
+    current_workspace: Option<&str>,
     cx: &AsyncApp,
 ) -> Result<CodexCredentials> {
     // Start the callback server FIRST so the redirect URI is ready
@@ -1152,6 +1438,16 @@ async fn do_oauth_flow(
         .append_pair("codex_cli_simplified_flow", "true")
         .append_pair("originator", "zed");
 
+    if let Some(current) = current_workspace {
+        auth_url
+            .query_pairs_mut()
+            .append_pair("current_workspace_id", current);
+    } else {
+        auth_url
+            .query_pairs_mut()
+            .append_pair("prompt", "select_account");
+    }
+
     // Open browser AFTER the listener is ready
     cx.update(|cx| cx.open_url(auth_url.as_str()));
 
@@ -1170,11 +1466,7 @@ async fn do_oauth_flow(
         .await
         .context("Token exchange failed")?;
 
-    let jwt = tokens
-        .id_token
-        .as_deref()
-        .unwrap_or(tokens.access_token.as_str());
-    let claims = extract_jwt_claims(jwt);
+    let claims = session_claims(tokens.id_token.as_deref(), &tokens.access_token);
 
     Ok(CodexCredentials {
         access_token: tokens.access_token,
@@ -1286,11 +1578,7 @@ async fn refresh_token(
 
     let tokens: TokenResponse =
         serde_json::from_str(&body).map_err(|e| RefreshError::Transient(e.into()))?;
-    let jwt = tokens
-        .id_token
-        .as_deref()
-        .unwrap_or(tokens.access_token.as_str());
-    let claims = extract_jwt_claims(jwt);
+    let claims = session_claims(tokens.id_token.as_deref(), &tokens.access_token);
 
     Ok(CodexCredentials {
         access_token: tokens.access_token,
@@ -1306,9 +1594,15 @@ struct JwtClaims {
     email: Option<String>,
 }
 
-/// Extract claims from a JWT payload (base64url middle segment).
-/// Extracts `chatgpt_account_id` from three possible locations (matching Roo Code's
-/// implementation) and the `email` claim.
+fn session_claims(identity: Option<&str>, access: &str) -> JwtClaims {
+    let mut claims = extract_jwt_claims(access);
+    if let Some(identity) = identity {
+        let identity = extract_jwt_claims(identity);
+        claims.account_id = claims.account_id.or(identity.account_id);
+        claims.email = identity.email.or(claims.email);
+    }
+    claims
+}
 fn extract_jwt_claims(jwt: &str) -> JwtClaims {
     let Some(payload_b64) = jwt.split('.').nth(1) else {
         return JwtClaims {
@@ -1338,14 +1632,8 @@ fn extract_jwt_claims(jwt: &str) -> JwtClaims {
                 .and_then(|v| v.get("chatgpt_account_id"))
                 .and_then(|v| v.as_str())
         })
-        .or_else(|| {
-            claims
-                .get("organizations")
-                .and_then(|v| v.as_array())
-                .and_then(|arr| arr.first())
-                .and_then(|org| org.get("id"))
-                .and_then(|v| v.as_str())
-        })
+        // Organization membership order does not identify the workspace selected at login.
+        .filter(|id| !id.is_empty())
         .map(|s| s.to_owned());
 
     let email = claims
@@ -1728,6 +2016,163 @@ mod tests {
         });
     }
 
+    #[test]
+    fn workspace_uses_selected_account_instead_of_first_membership() {
+        let jwt = |payload: &str| format!("test.{}.test", URL_SAFE_NO_PAD.encode(payload));
+        let identity =
+            jwt(r#"{"organizations":[{"id":"one"},{"id":"two"}],"email":"person@example.org"}"#);
+        let access = jwt(r#"{"https://api.openai.com/auth":{"chatgpt_account_id":"two"}}"#);
+        let claims = session_claims(Some(&identity), &access);
+        assert_eq!(claims.account_id.as_deref(), Some("two"));
+        assert_eq!(claims.email.as_deref(), Some("person@example.org"));
+        assert!(
+            session_claims(Some(&identity), "opaque")
+                .account_id
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn workspace_names_require_matching_identity() {
+        let body = serde_json::json!({"accounts":{
+            "default":{"account":{"name":"Wrong"}},
+            "a":{"account":{"account_id":"a","name":"  Alpha  Team  "}},
+            "b":{"account":{"account_id":"c","name":"Other"}},
+            "c":{"account":{"name":"  "}}
+        }});
+        assert_eq!(workspace_name(&body, "a").as_deref(), Some("Alpha Team"));
+        for id in ["b", "c", "default", "absent", ""] {
+            assert!(workspace_name(&body, id).is_none());
+        }
+    }
+
+    #[test]
+    fn extra_accounts_use_independent_keys_and_model_routes() {
+        let slots = [
+            WorkspaceSlot::Primary,
+            WorkspaceSlot::Secondary,
+            WorkspaceSlot::Additional(41),
+            WorkspaceSlot::Additional(42),
+        ];
+        for first in slots {
+            for second in slots {
+                assert_eq!(
+                    first == second,
+                    first.credentials_key() == second.credentials_key()
+                );
+                assert_eq!(first == second, first.provider_id() == second.provider_id());
+            }
+        }
+        assert_eq!(WorkspaceSlot::Primary.credentials_key(), CREDENTIALS_KEY);
+    }
+
+    #[test]
+    fn workspace_membership_distinguishes_users_and_workspaces() {
+        let mut first = make_fresh_credentials();
+        first.email = Some("person@example.org".into());
+        first.account_id = Some("one".into());
+        let mut second = first.clone();
+        assert!(first.same_membership(&second));
+        second.account_id = Some("two".into());
+        assert!(!first.same_membership(&second));
+        second.account_id = first.account_id.clone();
+        second.email = Some("other@example.org".into());
+        assert!(!first.same_membership(&second));
+    }
+
+    #[gpui::test]
+    async fn workspace_sessions_restore_route_usage_and_sign_out_separately(
+        cx: &mut TestAppContext,
+    ) {
+        let result = check_workspace_sessions(cx).await;
+        assert!(result.is_ok(), "Workspace session test failed: {result:?}");
+    }
+
+    async fn check_workspace_sessions(cx: &mut TestAppContext) -> Result<()> {
+        let store = Arc::new(FakeCredentialsProvider::new());
+        for (slot, id) in [
+            (WorkspaceSlot::Primary, "one"),
+            (WorkspaceSlot::Secondary, "two"),
+        ] {
+            let mut credentials = make_fresh_credentials();
+            credentials.email = Some("person@example.org".into());
+            credentials.account_id = Some(id.to_string());
+            credentials.access_token = format!("test-{id}");
+            store
+                .entry(&slot.credentials_key())
+                .lock()
+                .replace(("Bearer".into(), serde_json::to_vec(&credentials)?));
+        }
+        let client = FakeHttpClient::create(|request| async move {
+            let id = request
+                .headers()
+                .get("chatgpt-account-id")
+                .context("missing workspace")?
+                .to_str()?;
+            assert_eq!(
+                request
+                    .headers()
+                    .get("authorization")
+                    .context("missing auth")?
+                    .to_str()?,
+                format!("Bearer test-{id}")
+            );
+            let body = if request.uri().path().ends_with("/usage") {
+                serde_json::json!({"rate_limit":{"primary_window":{"used_percent":if id=="one" {20} else {70}}}})
+            } else if request.uri().path() == "/backend-api/wham/accounts/check" {
+                serde_json::json!({"accounts":[{"id":"two","name":"Beta"},{"id":"one","name":"Alpha"}]})
+            } else {
+                serde_json::json!({"models":[]})
+            };
+            Ok(http_client::Response::builder()
+                .status(200)
+                .body(http_client::AsyncBody::from(body.to_string()))?)
+        });
+        let first = cx.new(|cx| State::new(client.clone(), store.clone(), cx));
+        let second = cx.new(|cx| {
+            State::for_workspace(WorkspaceSlot::Secondary, client.clone(), store.clone(), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            first
+                .read_with(cx, |state, _| state.workspace_name())
+                .as_deref(),
+            Some("Alpha")
+        );
+        assert_eq!(
+            second
+                .read_with(cx, |state, _| state.workspace_name())
+                .as_deref(),
+            Some("Beta")
+        );
+        let one = first.update(cx, |state, cx| state.fetch_usage(cx));
+        let two = second.update(cx, |state, cx| state.fetch_usage(cx));
+        assert_eq!(
+            one.await?["rate_limit"]["primary_window"]["used_percent"],
+            20
+        );
+        assert_eq!(
+            two.await?["rate_limit"]["primary_window"]["used_percent"],
+            70
+        );
+        second.update(cx, |state, cx| state.sign_out(cx)).await?;
+        assert!(
+            second
+                .read_with(cx, |state, _| state.workspace_name())
+                .is_none()
+        );
+        assert_eq!(
+            first
+                .read_with(cx, |state, _| state.workspace_name())
+                .as_deref(),
+            Some("Alpha")
+        );
+        assert!(store.secondary.lock().is_none());
+        assert!(store.storage.lock().is_some());
+        assert!(first.read_with(cx, |state, _| state.is_authenticated()));
+        Ok(())
+    }
+
     #[gpui::test]
     async fn test_initial_load_restores_persisted_credentials(cx: &mut TestAppContext) {
         let creds = make_fresh_credentials();
@@ -1826,7 +2271,7 @@ mod tests {
             };
             assert_eq!(model.supports_ultrafast(), expected);
             assert_eq!(
-                codex_responses_request(&model, request)?.service_tier,
+                codex_responses_request(&PROVIDER_ID, &model, request)?.service_tier,
                 expected.then_some(open_ai::ServiceTier::Ultrafast),
             );
         }
@@ -2561,12 +3006,23 @@ mod tests {
     }
 
     struct FakeCredentialsProvider {
+        secondary: Mutex<Option<(String, Vec<u8>)>>,
         storage: Mutex<Option<(String, Vec<u8>)>>,
     }
 
     impl FakeCredentialsProvider {
+        fn entry(&self, key: &str) -> &Mutex<Option<(String, Vec<u8>)>> {
+            if key == CREDENTIALS_KEY {
+                &self.storage
+            } else {
+                assert_eq!(key, WorkspaceSlot::Secondary.credentials_key());
+                &self.secondary
+            }
+        }
+
         fn new() -> Self {
             Self {
+                secondary: Mutex::new(None),
                 storage: Mutex::new(None),
             }
         }
@@ -2575,20 +3031,20 @@ mod tests {
     impl CredentialsProvider for FakeCredentialsProvider {
         fn read_credentials<'a>(
             &'a self,
-            _url: &'a str,
+            url: &'a str,
             _cx: &'a AsyncApp,
         ) -> Pin<Box<dyn Future<Output = Result<Option<(String, Vec<u8>)>>> + 'a>> {
-            Box::pin(async { Ok(self.storage.lock().clone()) })
+            Box::pin(async { Ok(self.entry(url).lock().clone()) })
         }
 
         fn write_credentials<'a>(
             &'a self,
-            _url: &'a str,
+            url: &'a str,
             username: &'a str,
             password: &'a [u8],
             _cx: &'a AsyncApp,
         ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
-            self.storage
+            self.entry(url)
                 .lock()
                 .replace((username.to_string(), password.to_vec()));
             Box::pin(async { Ok(()) })
@@ -2596,10 +3052,10 @@ mod tests {
 
         fn delete_credentials<'a>(
             &'a self,
-            _url: &'a str,
+            url: &'a str,
             _cx: &'a AsyncApp,
         ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
-            *self.storage.lock() = None;
+            *self.entry(url).lock() = None;
             Box::pin(async { Ok(()) })
         }
     }
@@ -2624,6 +3080,10 @@ mod tests {
         cx: &mut TestAppContext,
     ) -> Entity<State> {
         cx.new(|_cx| State {
+            slot: WorkspaceSlot::Primary,
+            other_workspaces: Vec::new(),
+            workspace_name: None,
+            workspace_lookup: None,
             credentials,
             sign_in_state: SignInState::Idle,
             refresh_task: None,

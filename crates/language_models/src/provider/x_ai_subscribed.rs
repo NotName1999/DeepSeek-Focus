@@ -88,6 +88,22 @@ impl LanguageModelProvider for XAiSubscribedProvider {
         self.default_model(cx).into_iter().collect()
     }
 
+    fn supports_quota(&self, _: &App) -> bool {
+        true
+    }
+
+    fn quota_view(
+        &self,
+        _model: &language_model::LanguageModelId,
+        cx: &mut App,
+    ) -> Option<gpui::AnyView> {
+        Some(super::quota::dashboard(
+            "SuperGrok",
+            "https://grok.com/dashboard",
+            cx,
+        ))
+    }
+
     fn is_authenticated(&self, cx: &App) -> bool {
         self.state.read(cx).is_authenticated()
     }

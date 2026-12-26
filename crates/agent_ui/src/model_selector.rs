@@ -9,15 +9,14 @@ use collections::{HashSet, IndexMap};
 use futures::FutureExt;
 use fuzzy_nucleo::StringMatchCandidate;
 use gpui::{
-    Action, AsyncWindowContext, BackgroundExecutor, DismissEvent, FocusHandle, Subscription, Task,
-    TaskExt, WeakEntity,
+    AsyncWindowContext, BackgroundExecutor, DismissEvent, FocusHandle, Subscription, Task, TaskExt,
+    WeakEntity,
 };
 use itertools::Itertools;
 use picker::{Picker, PickerDelegate};
 use settings::SettingsStore;
 use ui::{DocumentationAside, IntoElement, prelude::*};
 use util::ResultExt;
-use zed_actions::agent::OpenSettings;
 
 use crate::model_search;
 use crate::ui::{
@@ -348,6 +347,7 @@ impl PickerDelegate for ModelPickerDelegate {
                         })
                         .child(
                             ModelSelectorListItem::new(ix, model_info.name.clone())
+                                .provider(model_info.provider_name.clone())
                                 .map(|this| match &model_info.icon {
                                     Some(AgentModelIcon::Path(path)) => this.icon_path(path.clone()),
                                     Some(AgentModelIcon::Named(icon)) => this.icon(*icon),
@@ -400,7 +400,7 @@ impl PickerDelegate for ModelPickerDelegate {
             return None;
         }
 
-        Some(ModelSelectorFooter::new(OpenSettings.boxed_clone(), focus_handle).into_any_element())
+        Some(ModelSelectorFooter::new(focus_handle).into_any_element())
     }
 }
 
@@ -517,6 +517,7 @@ mod tests {
                         .map(|model| acp_thread::AgentModelInfo {
                             id: AgentModelId::new(model),
                             name: model.to_string().into(),
+                            provider_name: None,
                             description: None,
                             icon: None,
                             is_latest: false,
@@ -699,6 +700,7 @@ mod tests {
                 AgentModelInfo {
                     id: AgentModelId::new("auto"),
                     name: "Auto".into(),
+                    provider_name: None,
                     description: None,
                     icon: None,
                     is_latest: false,
@@ -709,6 +711,7 @@ mod tests {
                 AgentModelInfo {
                     id: AgentModelId::new("manual"),
                     name: "Manual".into(),
+                    provider_name: None,
                     description: None,
                     icon: None,
                     is_latest: false,
@@ -720,6 +723,7 @@ mod tests {
             models.extend((0..count).map(|index| AgentModelInfo {
                 id: AgentModelId::new(format!("extra-{index}")),
                 name: format!("Extra {index}").into(),
+                provider_name: None,
                 description: None,
                 icon: None,
                 is_latest: false,
@@ -957,6 +961,7 @@ mod tests {
             acp_thread::AgentModelInfo {
                 id: AgentModelId::new("zed/claude"),
                 name: "Claude".into(),
+                provider_name: None,
                 description: None,
                 icon: None,
                 is_latest: false,
@@ -967,6 +972,7 @@ mod tests {
             acp_thread::AgentModelInfo {
                 id: AgentModelId::new("zed/gemini"),
                 name: "Gemini".into(),
+                provider_name: None,
                 description: None,
                 icon: None,
                 is_latest: false,
@@ -1011,6 +1017,7 @@ mod tests {
             acp_thread::AgentModelInfo {
                 id: AgentModelId::new("favorite-model"),
                 name: "Favorite".into(),
+                provider_name: None,
                 description: None,
                 icon: None,
                 is_latest: false,
@@ -1021,6 +1028,7 @@ mod tests {
             acp_thread::AgentModelInfo {
                 id: AgentModelId::new("regular-model"),
                 name: "Regular".into(),
+                provider_name: None,
                 description: None,
                 icon: None,
                 is_latest: false,

@@ -12,27 +12,148 @@ use language_model::{
     LanguageModelProviderName, LanguageModelProviderState, LanguageModelRequest, ModelRateLimiters,
     ProviderSettingsView, unavailable_error,
 };
-use openai_subscribed::{ChatGptModel, PROVIDER_ID, PROVIDER_NAME, State, language_model};
-use std::sync::Arc;
+use openai_subscribed::{ChatGptModel, State, WorkspaceSlot, language_model};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 use ui::{ConfiguredApiCard, prelude::*};
 
-const SUBSCRIPTION_DESCRIPTION: &str =
-    "Sign in with your ChatGPT Plus or Pro subscription to use OpenAI models in DeepSeek Agent.";
+const SUBSCRIPTION_DESCRIPTION: &str = "Choose your account and workspace in the browser. Add another account to keep multiple sessions connected.";
+
+#[derive(Clone, Default)]
+struct WorkspaceNames {
+    primary: Rc<RefCell<Option<SharedString>>>,
+    secondary: Rc<RefCell<Option<SharedString>>>,
+}
+
+impl WorkspaceNames {
+    fn for_slot(&self, slot: WorkspaceSlot) -> &RefCell<Option<SharedString>> {
+        match slot {
+            WorkspaceSlot::Primary | WorkspaceSlot::Additional(_) => &self.primary,
+            WorkspaceSlot::Secondary => &self.secondary,
+        }
+    }
+
+    fn label(&self, slot: WorkspaceSlot) -> LanguageModelProviderName {
+        let Some(name) = self.for_slot(slot).borrow().clone() else {
+            return LanguageModelProviderName::new("ChatGPT");
+        };
+        let same_name = self.primary.borrow().as_ref() == self.secondary.borrow().as_ref();
+        let source = if same_name {
+            slot.name().0
+        } else {
+            "ChatGPT".into()
+        };
+        LanguageModelProviderName(format!("{source} ({name})").into())
+    }
+}
 
 pub struct OpenAiSubscribedProvider {
+    names: WorkspaceNames,
+    slot: WorkspaceSlot,
     state: Entity<State>,
+    limits: super::quota::Limits,
+    usage: RefCell<Option<(u64, Entity<super::quota::QuotaPanel>)>>,
     request_limiters: ModelRateLimiters,
 }
 
 impl OpenAiSubscribedProvider {
+    fn usage_panel(&self, cx: &mut App) -> Option<Entity<super::quota::QuotaPanel>> {
+        if !self.is_authenticated(cx) {
+            self.usage.replace(None);
+            return None;
+        }
+        let generation = self.state.read(cx).auth_generation();
+        if let Some((saved, panel)) = self.usage.borrow().as_ref()
+            && *saved == generation
+        {
+            return Some(panel.clone());
+        }
+        self.limits.clear();
+        let panel = super::quota::chatgpt(self.state.clone(), self.limits.clone(), cx);
+        self.usage.replace(Some((generation, panel.clone())));
+        Some(panel)
+    }
+
     pub fn new(
         http_client: Arc<dyn HttpClient>,
         credentials_provider: Arc<dyn CredentialsProvider>,
         cx: &mut App,
     ) -> Self {
-        let state = cx.new(|cx| State::new(http_client, credentials_provider, cx));
+        Self::for_workspace(
+            WorkspaceSlot::Primary,
+            WorkspaceNames::default(),
+            http_client,
+            credentials_provider,
+            cx,
+        )
+    }
+
+    pub(crate) fn legacy_secondary(
+        &self,
+        client: Arc<dyn HttpClient>,
+        credentials: Arc<dyn CredentialsProvider>,
+        cx: &mut App,
+    ) -> Self {
+        Self::for_workspace(
+            WorkspaceSlot::Secondary,
+            self.names.clone(),
+            client,
+            credentials,
+            cx,
+        )
+    }
+
+    pub(crate) fn extra(
+        id: u64,
+        client: Arc<dyn HttpClient>,
+        credentials: Arc<dyn CredentialsProvider>,
+        cx: &mut App,
+    ) -> Self {
+        Self::for_workspace(
+            WorkspaceSlot::Additional(id),
+            WorkspaceNames::default(),
+            client,
+            credentials,
+            cx,
+        )
+    }
+
+    fn model(&self, config: &ChatGptModel) -> LanguageModel {
+        let mut model = language_model(config);
+        model.provider_id = self.id();
+        model.provider_name = self.name();
+        model.telemetry_id = format!("{}/{}", self.id().0, config.id()).into();
+        model
+    }
+
+    fn for_workspace(
+        slot: WorkspaceSlot,
+        names: WorkspaceNames,
+        http_client: Arc<dyn HttpClient>,
+        credentials_provider: Arc<dyn CredentialsProvider>,
+        cx: &mut App,
+    ) -> Self {
+        let limits = super::quota::Limits::default();
+        let client = limits.track(http_client, "", None);
+        let state = cx.new(|cx| State::for_workspace(slot, client, credentials_provider, cx));
+        cx.observe(&state, {
+            let limits = limits.clone();
+            let names = names.clone();
+            move |state, cx| {
+                names
+                    .for_slot(slot)
+                    .replace(state.read(cx).workspace_name());
+                if !state.read(cx).is_authenticated() {
+                    limits.clear();
+                }
+            }
+        })
+        .detach();
         Self {
+            names,
+            slot,
             state,
+            limits,
+            usage: Default::default(),
             request_limiters: ModelRateLimiters::default(),
         }
     }
@@ -43,6 +164,9 @@ impl OpenAiSubscribedProvider {
         model: &LanguageModel,
         cx: &App,
     ) -> Result<ChatGptModel, LanguageModelCompletionError> {
+        if model.provider_id != self.id() {
+            return Err(unavailable_error(model));
+        }
         self.state
             .read(cx)
             .available_models()
@@ -63,11 +187,11 @@ impl LanguageModelProviderState for OpenAiSubscribedProvider {
 
 impl LanguageModelProvider for OpenAiSubscribedProvider {
     fn id(&self) -> LanguageModelProviderId {
-        PROVIDER_ID
+        self.slot.provider_id()
     }
 
     fn name(&self) -> LanguageModelProviderName {
-        PROVIDER_NAME
+        self.names.label(self.slot)
     }
 
     fn icon(&self) -> IconOrSvg {
@@ -75,30 +199,60 @@ impl LanguageModelProvider for OpenAiSubscribedProvider {
     }
 
     fn default_model(&self, cx: &App) -> Option<LanguageModel> {
+        if !self.is_authenticated(cx) {
+            return None;
+        }
         self.state
             .read(cx)
             .default_model()
-            .map(|model| language_model(&model))
+            .map(|model| self.model(&model))
     }
 
     fn default_fast_model(&self, cx: &App) -> Option<LanguageModel> {
+        if !self.is_authenticated(cx) {
+            return None;
+        }
         self.state
             .read(cx)
             .default_fast_model()
-            .map(|model| language_model(&model))
+            .map(|model| self.model(&model))
     }
 
     fn provided_models(&self, cx: &App) -> Vec<LanguageModel> {
+        if !self.is_authenticated(cx) {
+            return Vec::new();
+        }
         self.state
             .read(cx)
             .available_models()
             .iter()
-            .map(language_model)
+            .map(|model| self.model(model))
             .collect()
     }
 
     fn recommended_models(&self, cx: &App) -> Vec<LanguageModel> {
         self.default_model(cx).into_iter().collect()
+    }
+
+    fn supports_quota(&self, _: &App) -> bool {
+        true
+    }
+
+    fn quota_fraction_left(
+        &self,
+        _model: &language_model::LanguageModelId,
+        cx: &mut App,
+    ) -> Option<f32> {
+        let panel = self.usage_panel(cx)?;
+        super::quota::QuotaPanel::fraction_left(&panel, cx)
+    }
+
+    fn quota_view(
+        &self,
+        _model: &language_model::LanguageModelId,
+        cx: &mut App,
+    ) -> Option<gpui::AnyView> {
+        Some(self.usage_panel(cx)?.into())
     }
 
     fn is_authenticated(&self, cx: &App) -> bool {
@@ -135,7 +289,7 @@ impl LanguageModelProvider for OpenAiSubscribedProvider {
         let title = if is_authenticated {
             None
         } else {
-            Some("Configure ChatGPT".into())
+            Some(format!("Connect {}", self.name().0).into())
         };
         let description = if is_authenticated {
             None
@@ -150,9 +304,13 @@ impl LanguageModelProvider for OpenAiSubscribedProvider {
                 create_view: Arc::new({
                     let state = self.state.clone();
                     move |_window, cx| {
-                        cx.new(|_cx| ConfigurationView {
-                            state: state.clone(),
-                            compact: true,
+                        cx.new(|cx| {
+                            cx.observe(&state, |_: &mut ConfigurationView, _, cx| cx.notify())
+                                .detach();
+                            ConfigurationView {
+                                state: state.clone(),
+                                compact: true,
+                            }
                         })
                         .into()
                     }
@@ -231,6 +389,17 @@ impl Render for ConfigurationView {
                 .email()
                 .map(|e| format!("Signed in as {e}"))
                 .unwrap_or_else(|| "Signed in".to_string());
+            let workspace = state.workspace_id().map(|id| {
+                let suffix: String = id
+                    .chars()
+                    .rev()
+                    .take(8)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                format!("Workspace ID ending in {suffix}")
+            });
             let model_catalog_error = state.model_catalog_error();
 
             let state_entity = self.state.clone();
@@ -246,6 +415,13 @@ impl Render for ConfigurationView {
                                 .detach_and_log_err(cx);
                         })),
                 )
+                .when_some(workspace, |column, workspace| {
+                    column.child(
+                        Label::new(workspace)
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    )
+                })
                 .when_some(model_catalog_error, |this, error| {
                     this.child(
                         h_flex()
@@ -268,8 +444,15 @@ impl Render for ConfigurationView {
 
         let is_signing_in = state.is_signing_in();
         let is_sign_in_cancellable = state.is_sign_in_cancellable();
-        let button_label = if is_signing_in {
+        let loading = state.load_task().is_some();
+        let other_connected = state.has_other_session(cx);
+        let workspace_state = self.state.clone();
+        let button_label = if loading {
+            "Loading..."
+        } else if is_signing_in {
             "Signing in…"
+        } else if other_connected {
+            "Other Account"
         } else {
             "Sign In"
         };
@@ -282,13 +465,25 @@ impl Render for ConfigurationView {
             .child(
                 h_flex()
                     .gap_2()
+                    .flex_wrap()
+                    .when(other_connected && !is_signing_in && !loading, |row| {
+                        row.child(
+                            Button::new("sign-in-workspace", "Other Workspace")
+                                .style(ButtonStyle::Filled)
+                                .size(ButtonSize::Medium)
+                                .on_click(move |_, _, cx| {
+                                    workspace_state
+                                        .update(cx, |state, cx| state.sign_in_to_workspace(cx));
+                                }),
+                        )
+                    })
                     .child(
                         Button::new("sign-in", button_label)
                             .when(!self.compact, |this| this.full_width())
                             .style(ButtonStyle::Outlined)
                             .size(ButtonSize::Medium)
                             .loading(is_signing_in)
-                            .disabled(is_signing_in)
+                            .disabled(is_signing_in || loading)
                             .on_click(move |_, _window, cx| {
                                 provider_state.update(cx, |state, cx| state.sign_in(cx));
                             }),

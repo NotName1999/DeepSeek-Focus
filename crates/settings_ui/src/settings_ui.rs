@@ -1041,6 +1041,7 @@ pub struct SettingsWindow {
     pub(crate) provider_configuration_views:
         HashMap<language_model::LanguageModelProviderId, gpui::AnyView>,
     /// The provider whose configuration sub-page is currently open, if any.
+    pub(crate) account_form: Option<pages::AccountForm>,
     pub(crate) configuring_provider: Option<language_model::LanguageModelProviderId>,
     /// Directory path of the skill whose share link was most recently copied,
     /// used to show a transient "copied" checkmark on its share button.
@@ -2232,6 +2233,7 @@ impl SettingsWindow {
             bottom_spacer_height: px(0.),
             last_copied_link_path: None,
             provider_configuration_views: HashMap::default(),
+            account_form: None,
             configuring_provider: None,
             last_copied_skill_directory_path: None,
             llm_provider_form: None,
@@ -4732,10 +4734,13 @@ impl SettingsWindow {
     pub(crate) fn pop_sub_page(&mut self, window: &mut Window, cx: &mut Context<SettingsWindow>) {
         self.regex_validation_error = None;
         self.sandbox_host_validation_error = None;
-        if let Some(popped) = self.sub_page_stack.pop()
-            && popped.link.r#type == SubPageType::SkillCreator
-        {
-            self.skill_creator_page = None;
+        if let Some(popped) = self.sub_page_stack.pop() {
+            if popped.link.r#type == SubPageType::SkillCreator {
+                self.skill_creator_page = None;
+            }
+            if popped.link.json_path == Some("llm_providers") {
+                self.account_form = None;
+            }
         }
         self.retry_llm_provider_authentication(cx);
         self.content_focus_handle.focus_handle(cx).focus(window, cx);
@@ -4826,6 +4831,12 @@ impl Render for SettingsWindow {
 
         client_side_decorations(
             v_flex()
+                .when(workspace::video_skin::active(cx), |root| {
+                    // The standalone settings window has no wallpaper behind the translucent theme.
+                    let mut backdrop = cx.theme().colors().background;
+                    backdrop.a = 1.0;
+                    root.bg(backdrop)
+                })
                 .text_color(cx.theme().colors().text)
                 .size_full()
                 .children(self.title_bar.clone())
@@ -5681,6 +5692,7 @@ pub mod test {
                 sandbox_host_validation_error: None,
                 last_copied_link_path: None,
                 provider_configuration_views: HashMap::default(),
+                account_form: None,
                 configuring_provider: None,
                 last_copied_skill_directory_path: None,
                 llm_provider_form: None,
@@ -5824,6 +5836,7 @@ pub mod test {
             sandbox_host_validation_error: None,
             last_copied_link_path: None,
             provider_configuration_views: HashMap::default(),
+            account_form: None,
             configuring_provider: None,
             last_copied_skill_directory_path: None,
             llm_provider_form: None,

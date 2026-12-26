@@ -53,10 +53,12 @@ impl Render for ModelSelectorPopover {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let selector = self.selector.read(cx);
         let model = selector.delegate.active_model();
-        let model_name = model
-            .as_ref()
-            .map(|model| model.name.clone())
-            .unwrap_or_else(|| SharedString::from("Select a Model"));
+        let model_name = model.as_ref().map(|model| match &model.provider_name {
+            Some(provider) => SharedString::from(format!("{} · {}", model.name, provider)),
+            None => model.name.clone(),
+        });
+        let tooltip_model = model_name.clone();
+        let model_name = model_name.unwrap_or_else(|| SharedString::from("Select a Model"));
 
         let model_icon = model.as_ref().and_then(|model| model.icon.clone());
 
@@ -71,6 +73,7 @@ impl Render for ModelSelectorPopover {
         let tooltip = Tooltip::element({
             move |_, _cx| {
                 ModelSelectorTooltip::new()
+                    .model(tooltip_model.clone())
                     .show_cycle_row(show_cycle_row)
                     .into_any_element()
             }
@@ -79,6 +82,7 @@ impl Render for ModelSelectorPopover {
         PickerPopoverMenu::new(
             self.selector.clone(),
             Button::new("active-model", model_name)
+                .truncate(true)
                 .label_size(LabelSize::Small)
                 .color(color)
                 .when_some(model_icon, |this, icon| {

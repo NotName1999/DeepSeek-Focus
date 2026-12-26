@@ -828,6 +828,49 @@ impl CopilotChat {
         self.oauth_token.is_some()
     }
 
+    pub fn supports_quota(&self) -> bool {
+        self.configuration.enterprise_uri.is_none()
+    }
+
+    pub fn fetch_quota(
+        &self,
+    ) -> impl std::future::Future<Output = Result<serde_json::Value>> + use<> {
+        let client = self.client.clone();
+        let token = self.oauth_token.clone();
+        let supported = self.supports_quota();
+        async move {
+            anyhow::ensure!(supported, "Quota unavailable for this enterprise host.");
+            let token = token.context("Sign in to GitHub Copilot first.")?;
+            let mut authorization =
+                http_client::http::HeaderValue::from_str(&format!("Bearer {token}"))
+                    .context("Invalid Copilot credentials.")?;
+            authorization.set_sensitive(true);
+            let request = HttpRequest::builder()
+                .uri("https://api.github.com/copilot_internal/user")
+                .header("Authorization", authorization)
+                .header("Accept", "application/json")
+                .follow_redirects(http_client::RedirectPolicy::NoFollow)
+                .timeout(std::time::Duration::from_secs(15))
+                .body(AsyncBody::default())?;
+            let response = client
+                .send(request)
+                .await
+                .map_err(|_| anyhow!("Could not reach GitHub."))?;
+            anyhow::ensure!(
+                response.status().is_success(),
+                "Quota unavailable (HTTP {}).",
+                response.status().as_u16()
+            );
+            let mut bytes = Vec::new();
+            response
+                .into_body()
+                .take(1024 * 1024)
+                .read_to_end(&mut bytes)
+                .await?;
+            serde_json::from_slice(&bytes).context("Invalid Copilot usage response.")
+        }
+    }
+
     pub fn models(&self) -> Option<&[Model]> {
         self.models.as_deref()
     }

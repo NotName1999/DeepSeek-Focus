@@ -45,6 +45,7 @@ pub struct OpenRouterLanguageModelProvider {
 }
 
 pub struct State {
+    quota_panel: Option<(std::sync::Weak<str>, Entity<super::quota::QuotaPanel>)>,
     api_key_state: ApiKeyState,
     credentials_provider: Arc<dyn CredentialsProvider>,
     http_client: Arc<dyn HttpClient>,
@@ -59,6 +60,7 @@ impl State {
     }
 
     fn set_api_key(&mut self, api_key: Option<String>, cx: &mut Context<Self>) -> Task<Result<()>> {
+        self.quota_panel = None;
         let credentials_provider = self.credentials_provider.clone();
         let api_url = OpenRouterLanguageModelProvider::api_url(cx);
         let task = self.api_key_state.store(
@@ -145,6 +147,30 @@ impl State {
 }
 
 impl OpenRouterLanguageModelProvider {
+    pub(crate) fn use_account_key(&self, variable: language_model::EnvVar, cx: &mut App) {
+        self.state.update(cx, |state, cx| {
+            state.api_key_state = language_model::ApiKeyState::new(Self::api_url(cx), variable);
+        });
+    }
+
+    fn quota_panel(&self, cx: &mut App) -> Option<Entity<super::quota::QuotaPanel>> {
+        let service = super::quota::Service::OpenRouter;
+        let base = Self::api_url(cx);
+        let url = service.endpoint(&base)?;
+        let key = self.state.read(cx).api_key_state.key(&base)?;
+        let current = Arc::downgrade(&key);
+        if let Some((saved, panel)) = &self.state.read(cx).quota_panel
+            && saved.ptr_eq(&current)
+        {
+            return Some(panel.clone());
+        }
+        let panel = super::quota::balance(service, self.http_client.clone(), url, &key, cx);
+        self.state.update(cx, |state, _| {
+            state.quota_panel = Some((current, panel.clone()))
+        });
+        Some(panel)
+    }
+
     pub fn new(
         http_client: Arc<dyn HttpClient>,
         credentials_provider: Arc<dyn CredentialsProvider>,
@@ -165,6 +191,7 @@ impl OpenRouterLanguageModelProvider {
             })
             .detach();
             State {
+                quota_panel: None,
                 api_key_state: ApiKeyState::new(Self::api_url(cx), (*API_KEY_ENV_VAR).clone()),
                 credentials_provider,
                 http_client: http_client.clone(),
@@ -340,6 +367,29 @@ impl LanguageModelProvider for OpenRouterLanguageModelProvider {
             .iter()
             .map(language_model)
             .collect()
+    }
+
+    fn supports_quota(&self, cx: &App) -> bool {
+        super::quota::Service::OpenRouter
+            .endpoint(&Self::api_url(cx))
+            .is_some()
+    }
+
+    fn quota_fraction_left(
+        &self,
+        _model: &language_model::LanguageModelId,
+        cx: &mut App,
+    ) -> Option<f32> {
+        let panel = self.quota_panel(cx)?;
+        super::quota::QuotaPanel::fraction_left(&panel, cx)
+    }
+
+    fn quota_view(
+        &self,
+        _model: &language_model::LanguageModelId,
+        cx: &mut App,
+    ) -> Option<gpui::AnyView> {
+        Some(self.quota_panel(cx)?.into())
     }
 
     fn is_authenticated(&self, cx: &App) -> bool {

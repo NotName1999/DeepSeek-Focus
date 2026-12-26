@@ -86,6 +86,12 @@ impl State {
 }
 
 impl DeepSeekLanguageModelProvider {
+    pub(crate) fn use_account_key(&self, variable: language_model::EnvVar, cx: &mut App) {
+        self.state.update(cx, |state, cx| {
+            state.api_key_state = language_model::ApiKeyState::new(Self::api_url(cx), variable);
+        });
+    }
+
     pub fn new(
         http_client: Arc<dyn HttpClient>,
         credentials_provider: Arc<dyn CredentialsProvider>,
@@ -204,6 +210,24 @@ impl LanguageModelProvider for DeepSeekLanguageModelProvider {
             .values()
             .map(language_model)
             .collect()
+    }
+
+    fn supports_quota(&self, cx: &App) -> bool {
+        super::quota::Service::DeepSeek
+            .endpoint(&Self::api_url(cx))
+            .is_some()
+    }
+
+    fn quota_view(
+        &self,
+        _model: &language_model::LanguageModelId,
+        cx: &mut App,
+    ) -> Option<gpui::AnyView> {
+        let service = super::quota::Service::DeepSeek;
+        let base = Self::api_url(cx);
+        let url = service.endpoint(&base)?;
+        let key = self.state.read(cx).api_key_state.key(&base)?;
+        Some(super::quota::balance(service, self.http_client.clone(), url, &key, cx).into())
     }
 
     fn is_authenticated(&self, cx: &App) -> bool {

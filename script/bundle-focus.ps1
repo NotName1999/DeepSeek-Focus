@@ -1,5 +1,9 @@
 [CmdletBinding()]
-param([switch]$Install, [switch]$Offline)
+param(
+    [switch]$Install,
+    [switch]$Offline,
+    [ValidateSet('Debug','Release')][string]$BuildOnly
+)
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
@@ -11,6 +15,7 @@ $intermediate = Join-Path $target 'focus-release-build'
 $resources = Join-Path $root 'crates\zed\resources\windows'
 $buildTools = Join-Path $target 'focus-build-tools'
 $previous = @{}
+if ($BuildOnly -and $Install) { throw 'BuildOnly cannot be combined with Install.' }
 
 Push-Location -LiteralPath $root
 try {
@@ -19,24 +24,25 @@ try {
     if (!$studio) { throw 'Install the Visual Studio x64 C++ toolchain.' }
     $version = (Get-Content -LiteralPath "$studio\VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt" -Raw).Trim()
     $compiler = "$studio\VC\Tools\MSVC\$version"
-    $tools = $compiler
-    if (!(Test-Path -LiteralPath "$compiler\lib\spectre\x64\libcmt.lib")) {
-        $tools = "$env:LOCALAPPDATA\ZedBuild\MSVC-$version"
-    }
-    if (!(Test-Path -LiteralPath "$tools\lib\spectre\x64\libcmt.lib")) {
+    $tools = @($compiler, "$buildTools\Contents\VC\Tools\MSVC\$version", "$env:LOCALAPPDATA\ZedBuild\MSVC-$version") |
+        Where-Object { Test-Path -LiteralPath "$_\lib\spectre\x64\libcmt.lib" } | Select-Object -First 1
+    if (!$tools -and $BuildOnly -eq 'Debug') { $tools = $compiler }
+    if (!$tools) {
         throw "Install the x64 Spectre-mitigated libraries for MSVC $version."
     }
     $kits = "${env:ProgramFiles(x86)}\Windows Kits\10"
-    $sdk = Get-ChildItem -LiteralPath "$kits\Lib" -Directory |
+    $sdks = Get-ChildItem -LiteralPath "$kits\Lib" -Directory |
         Where-Object { (Test-Path -LiteralPath "$($_.FullName)\um\x64\kernel32.lib") -and (Test-Path -LiteralPath "$kits\bin\$($_.Name)\x64\rc.exe") } |
-        Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1 -ExpandProperty Name
+        Sort-Object { [version]$_.Name } -Descending | Select-Object -ExpandProperty Name
+    $sdk = $sdks | Select-Object -First 1
+    if ($BuildOnly -and $sdks -contains '10.0.26100.0') { $sdk = '10.0.26100.0' }
     if (!$sdk) { throw 'Install a Windows SDK with the x64 libraries and rc.exe.' }
     $cmake = "$studio\Common7\IDE\CommonExtensions\Microsoft\CMake"
     $iscc = @("$buildTools\Inno\ISCC.exe", "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") |
         Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-    if (!$iscc) { $iscc = (Get-Command ISCC.exe).Source }
+    if (!$BuildOnly -and !$iscc) { $iscc = (Get-Command ISCC.exe).Source }
     $environment = @{
-        PATH = "$tools\bin\Hostx64\x64;$kits\bin\$sdk\x64;$cmake\CMake\bin;$cmake\Ninja;$buildTools;$buildTools\ffmpeg\bin;$env:PATH"
+        PATH = "$tools\bin\Hostx64\x64;$compiler\bin\Hostx64\x64;$kits\bin\$sdk\x64;$cmake\CMake\bin;$cmake\Ninja;$buildTools;$buildTools\ffmpeg\bin;$env:PATH"
         LIB = "$tools\lib\spectre\x64;$compiler\lib\x64;$kits\Lib\$sdk\ucrt\x64;$kits\Lib\$sdk\um\x64"
         INCLUDE = "$compiler\include;$kits\Include\$sdk\ucrt;$kits\Include\$sdk\um;$kits\Include\$sdk\shared;$kits\Include\$sdk\winrt;$kits\Include\$sdk\cppwinrt"
         VCINSTALLDIR = "$studio\VC\"
@@ -57,12 +63,32 @@ try {
         CARGO_PROFILE_RELEASE_LTO = 'off'
         CARGO_PROFILE_RELEASE_DEBUG = '0'
     }
+    if ($BuildOnly) {
+        $environment.VCToolsInstallDir = "$compiler\"
+        $environment.CARGO_BUILD_JOBS = '2'
+        $environment.CARGO_PROFILE_DEV_DEBUG = '0'
+        $environment.LIB = "$tools\lib\spectre\x64;$tools\lib\x64;$compiler\lib\x64;$kits\Lib\$sdk\ucrt\x64;$kits\Lib\$sdk\um\x64"
+        if ($BuildOnly -eq 'Debug') {
+            $environment.LIB = "$tools\lib\x64;$compiler\lib\x64;$kits\Lib\$sdk\ucrt\x64;$kits\Lib\$sdk\um\x64"
+            foreach ($name in 'RELEASE_CHANNEL','ZED_RELEASE_CHANNEL','RELEASE_VERSION','CARGO_TARGET_DIR','CARGO_BUILD_BUILD_DIR') {
+                $environment[$name] = $null
+            }
+        }
+        Write-Host "Building DeepSeek Focus $BuildOnly x64 (MSVC $version, SDK $sdk)"
+    }
     foreach ($name in $environment.Keys) {
         $previous[$name] = [Environment]::GetEnvironmentVariable($name)
         [Environment]::SetEnvironmentVariable($name, $environment[$name])
     }
     $cargoFlags = @('--locked')
     if ($Offline) { $cargoFlags += '--offline' }
+    if ($BuildOnly -eq 'Debug') {
+        & cargo build @cargoFlags -p zed -p cli
+        if ($LASTEXITCODE) { throw "Cargo build failed with code $LASTEXITCODE" }
+        $executable = Get-Item -LiteralPath "$target\debug\deepseek.exe"
+        Write-Host "Debug ready: $($executable.FullName)"
+        return
+    }
     & cargo build --release @cargoFlags -p zed -p cli -p auto_update_helper
     if ($LASTEXITCODE) { throw "Cargo build failed with code $LASTEXITCODE" }
     $product = (Get-Item -LiteralPath "$release\deepseek.exe").VersionInfo
@@ -79,7 +105,11 @@ try {
     Copy-Item -LiteralPath "$resources\zed.sh" -Destination "$release\bin\deepseek" -Force
     Copy-Item -LiteralPath "$release\auto-update-helper.exe" -Destination "$release\tools\auto_update_helper.exe" -Force
     [IO.File]::WriteAllText("$release\tools\focus-version.txt", $env:RELEASE_VERSION)
-    $media = Split-Path -LiteralPath (Get-Command ffmpeg.exe -CommandType Application | Select-Object -First 1).Source
+    $ffmpeg = Get-Item -LiteralPath (Get-Command ffmpeg.exe -CommandType Application | Select-Object -First 1).Source
+    $media = $ffmpeg.DirectoryName
+    if ($ffmpeg.LinkType -eq 'SymbolicLink') {
+        $media = Split-Path -LiteralPath ($ffmpeg.Target | Select-Object -First 1)
+    }
     foreach ($tool in 'ffmpeg.exe','ffprobe.exe') {
         Copy-Item -LiteralPath "$media\$tool" -Destination "$release\tools\$tool" -Force
     }
@@ -98,7 +128,15 @@ try {
         'FFmpeg-README' = "$media\..\README.txt"
     }
     foreach ($entry in $licenses.GetEnumerator()) {
+        if ($BuildOnly -and !(Test-Path -LiteralPath $entry.Value)) {
+            Write-Warning "Missing notice: $($entry.Value)"
+            continue
+        }
         Copy-Item -LiteralPath $entry.Value -Destination "$release\licenses\$($entry.Key).txt" -Force
+    }
+    if ($BuildOnly) {
+        Write-Host "Release ready: $release\deepseek.exe ($($product.ProductVersion))"
+        return
     }
     & cargo about generate @cargoFlags --target x86_64-pc-windows-msvc --manifest-path crates/zed/Cargo.toml --config script/licenses/zed-licenses.toml script/licenses/template.md.hbs -o "$release\licenses\dependencies.md"
     if ($LASTEXITCODE) { throw 'Could not generate license notices. Install cargo-about 0.8.2.' }

@@ -273,6 +273,12 @@ fn apply_discovery_results(
 }
 
 impl OpenCodeLanguageModelProvider {
+    pub(crate) fn use_account_key(&self, variable: language_model::EnvVar, cx: &mut App) {
+        self.state.update(cx, |state, cx| {
+            state.api_key_state = language_model::ApiKeyState::new(Self::api_url(cx), variable);
+        });
+    }
+
     pub fn new(
         http_client: Arc<dyn HttpClient>,
         credentials_provider: Arc<dyn CredentialsProvider>,
@@ -502,12 +508,33 @@ impl LanguageModelProvider for OpenCodeLanguageModelProvider {
             .collect()
     }
 
+    fn supports_quota(&self, _: &App) -> bool {
+        true
+    }
+
+    fn quota_view(
+        &self,
+        _model: &language_model::LanguageModelId,
+        cx: &mut App,
+    ) -> Option<gpui::AnyView> {
+        Some(super::quota::dashboard(
+            "OpenCode usage",
+            "https://opencode.ai/auth",
+            cx,
+        ))
+    }
+
     fn is_authenticated(&self, cx: &App) -> bool {
         self.state.read(cx).is_authenticated()
     }
 
     fn authenticate(&self, cx: &mut App) -> Task<Result<(), AuthenticateError>> {
         self.state.update(cx, |state, cx| state.authenticate(cx))
+    }
+
+    fn set_api_key(&self, key: Option<String>, cx: &mut App) -> Task<Result<()>> {
+        self.state
+            .update(cx, |state, cx| state.set_api_key(key, cx))
     }
 
     fn refresh_models(&self, cx: &mut App) {

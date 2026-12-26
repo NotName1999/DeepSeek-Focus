@@ -20,14 +20,121 @@ use util::ResultExt as _;
 
 use crate::SettingsWindow;
 use crate::components::SettingsInputField;
+use language_models::accounts as profiles;
 
 pub(crate) fn render_llm_providers_page(
-    settings_window: &SettingsWindow,
+    _settings_window: &SettingsWindow,
     scroll_handle: &ScrollHandle,
-    window: &mut Window,
+    _window: &mut Window,
     cx: &mut Context<SettingsWindow>,
 ) -> AnyElement {
     let providers = LanguageModelRegistry::read_global(cx).providers();
+    let mut chatgpt = Vec::new();
+    let mut accounts = Vec::new();
+    let mut hosted = Vec::new();
+    let mut local = Vec::new();
+    let mut chat_login = None;
+    for provider in providers {
+        let id = provider.id();
+        let managed = profiles::service(&id, cx);
+        if id.0.as_str() == "openai-subscribed" {
+            chat_login = Some(id.clone());
+        }
+        if managed.as_deref() == Some("openai-subscribed")
+            && !provider.is_authenticated(cx)
+            && profiles::nickname(&id, cx).is_none()
+        {
+            continue;
+        }
+        let group = match managed.as_deref().unwrap_or(id.0.as_str()) {
+            "openai-subscribed" | "openai-subscribed-2" => &mut chatgpt,
+            "vncheater" | "copilot_chat" | "x_ai_subscribed" => &mut accounts,
+            "ollama" | "lmstudio" | "llama.cpp" => &mut local,
+            _ => &mut hosted,
+        };
+        let icon = match provider.icon() {
+            IconOrSvg::Svg(path) => Icon::from_external_svg(path),
+            IconOrSvg::Icon(name) => Icon::new(name),
+        };
+        let mut label = provider.name().0;
+        if managed.is_some() && provider.is_authenticated(cx) && provider.supports_quota(cx) {
+            label = match provider
+                .quota_fraction_left(&language_model::LanguageModelId("".into()), cx)
+            {
+                Some(left) if left > 0. && left < 0.01 => format!("{label}  <1% left").into(),
+                Some(left) => format!("{label}  {:.0}% left", left * 100.).into(),
+                None => format!("{label}  Connected").into(),
+            };
+        }
+        group.push(
+            Button::new(format!("select-provider-{}", id.0), label)
+                .style(ButtonStyle::Outlined)
+                .size(ButtonSize::Medium)
+                .tab_index(0_isize)
+                .start_icon(icon.size(IconSize::Small).color(Color::Accent))
+                .when(provider.is_authenticated(cx), |button| {
+                    button.end_icon(
+                        Icon::new(IconName::Check)
+                            .color(Color::Success)
+                            .size(IconSize::Small),
+                    )
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    open_provider_configuration(this, id.clone(), window, cx);
+                })),
+        );
+    }
+    if let Some(id) = chat_login {
+        let adding = !chatgpt.is_empty();
+        chatgpt.push(
+            Button::new(
+                "add-chatgpt-account",
+                if adding {
+                    "+ Add account"
+                } else {
+                    "+ Sign in with ChatGPT"
+                },
+            )
+            .style(ButtonStyle::Outlined)
+            .size(ButtonSize::Medium)
+            .tab_index(0_isize)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                open_account_page(this, id.clone(), adding, window, cx);
+                if adding && let Some(form) = this.account_form.as_mut() {
+                    form.adding = true;
+                    form.nickname = new_input("Work or Personal", None, false, window, cx);
+                }
+            })),
+        );
+    }
+    let directory = v_flex()
+        .flex_none()
+        .gap_3()
+        .py_4()
+        .child(Label::new("Accounts").size(LabelSize::Large))
+        .child(Label::new("Select ChatGPT or an API service to add an account, edit a nickname or check usage.").color(Color::Muted).size(LabelSize::Small))
+        .children(
+            [
+                ("ChatGPT", chatgpt),
+                ("Sign in with an account", accounts),
+                ("API keys and cloud services", hosted),
+                ("Local models", local),
+            ]
+            .into_iter()
+            .filter(|(_, buttons)| !buttons.is_empty())
+            .map(|(title, buttons)| {
+                v_flex()
+                    .gap_1p5()
+                    .child(Label::new(title).size(LabelSize::Small).color(Color::Muted))
+                    .child(h_flex().flex_wrap().gap_1p5().children(buttons))
+            }),
+        )
+        .child(Divider::horizontal().color(DividerColor::BorderFaded))
+        .child(
+            Label::new("Use Add Provider for a custom OpenAI or Anthropic endpoint.")
+                .size(LabelSize::Small)
+                .color(Color::Muted),
+        );
 
     v_flex()
         .id("llm-providers-page")
@@ -36,15 +143,7 @@ pub(crate) fn render_llm_providers_page(
         .pb_16()
         .track_scroll(scroll_handle)
         .overflow_y_scroll()
-        .children(
-            providers
-                .iter()
-                .enumerate()
-                .map(|(index, provider)| {
-                    render_provider_section(settings_window, provider, index == 0, window, cx)
-                })
-                .collect::<Vec<_>>(),
-        )
+        .child(directory)
         .into_any_element()
 }
 
@@ -141,44 +240,79 @@ pub(crate) fn render_add_llm_provider_popover(
 fn render_provider_section(
     settings_window: &SettingsWindow,
     provider: &Arc<dyn LanguageModelProvider>,
-    is_first: bool,
     window: &mut Window,
     cx: &mut Context<SettingsWindow>,
 ) -> AnyElement {
     let provider_id = provider.id();
     let provider_name = provider.name().0;
 
-    let body = match provider.settings_view(cx) {
-        Some(ProviderSettingsView::ApiKey(config)) => {
-            render_api_key_providers_item(provider, provider_name.clone(), config, cx)
-        }
-        Some(ProviderSettingsView::Inline(settings)) => {
-            let view = get_or_create_configuration_view(
+    let form = settings_window
+        .account_form
+        .as_ref()
+        .filter(|form| form.id == provider_id);
+    let adding = form.is_some_and(|form| form.adding);
+    let body = if adding || profiles::extra_api(&provider_id, cx) {
+        div().into_any_element()
+    } else {
+        match provider.settings_view(cx) {
+            Some(ProviderSettingsView::ApiKey(config)) => {
+                render_api_key_providers_item(provider, provider_name.clone(), config, cx)
+            }
+            Some(ProviderSettingsView::Inline(settings)) => {
+                let view = get_or_create_configuration_view(
+                    settings_window,
+                    &provider_id,
+                    settings.create_view,
+                    window,
+                    cx,
+                );
+                render_inline_body(
+                    provider_name.clone(),
+                    settings.title,
+                    settings.description,
+                    view,
+                )
+            }
+            Some(ProviderSettingsView::SubPage(settings)) => get_or_create_configuration_view(
                 settings_window,
                 &provider_id,
                 settings.create_view,
                 window,
                 cx,
-            );
-            render_inline_body(
-                provider_name.clone(),
-                settings.title,
-                settings.description,
-                view,
             )
+            .into_any_element(),
+            None => div().into_any_element(),
         }
-        Some(ProviderSettingsView::SubPage(settings)) => {
-            render_subpage_item(provider, settings.description, cx)
-        }
-        None => div().into_any_element(),
     };
 
+    let authenticated = provider.is_authenticated(cx);
+    let quota = form.filter(|form| !form.adding).and_then(|form| {
+        if !authenticated {
+            form.quota.replace(None);
+            return None;
+        }
+        if provider.supports_quota(cx) && form.quota.borrow().is_none() {
+            let view = provider.quota_view(&language_model::LanguageModelId("".into()), cx);
+            form.quota.replace(view);
+        }
+        form.quota.borrow().clone()
+    });
     v_flex()
         .min_w_0()
-        .map(|s| if is_first { s.pt_4() } else { s.pt_8() })
-        .gap_1p5()
-        .child(render_provider_header(provider_name, provider.icon(), cx))
-        .child(body)
+        .pt_4()
+        .gap_3()
+        .child(render_provider_header(
+            if adding && profiles::service(&provider_id, cx).as_deref() == Some("openai-subscribed")
+            {
+                "ChatGPT".into()
+            } else {
+                provider_name
+            },
+            provider.icon(),
+            cx,
+        ))
+        .when_some(form, |column, form| column.child(form.render(provider, cx)))
+        .when(!adding, |column| column.child(body).children(quota))
         .into_any_element()
 }
 
@@ -365,48 +499,6 @@ fn render_inline_body(
         .into_any_element()
 }
 
-fn render_subpage_item(
-    provider: &Arc<dyn LanguageModelProvider>,
-    description: Option<InlineDescription>,
-    cx: &mut Context<SettingsWindow>,
-) -> AnyElement {
-    let provider_id = provider.id();
-    let provider_name = provider.name().0;
-
-    h_flex()
-        .pt_2p5()
-        .w_full()
-        .min_w_0()
-        .gap_4()
-        .justify_between()
-        .child(
-            v_flex()
-                .w_full()
-                .min_w_0()
-                .max_w_1_2()
-                .gap_0p5()
-                .child(Label::new("Configure Provider"))
-                .when_some(description, |this, description| {
-                    this.child(render_inline_description(provider_name, description))
-                }),
-        )
-        .child(
-            Button::new(format!("configure-{}", provider_id.0), "Configure")
-                .style(ButtonStyle::OutlinedGhost)
-                .size(ButtonSize::Medium)
-                .end_icon(
-                    Icon::new(IconName::ChevronRight)
-                        .size(IconSize::Small)
-                        .color(Color::Muted),
-                )
-                .tab_index(0isize)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    open_provider_configuration(this, provider_id.clone(), window, cx);
-                })),
-        )
-        .into_any_element()
-}
-
 fn render_inline_description(
     provider_name: SharedString,
     description: InlineDescription,
@@ -431,17 +523,355 @@ fn render_inline_description(
     }
 }
 
+pub(crate) struct AccountForm {
+    id: LanguageModelProviderId,
+    nickname: Entity<Editor>,
+    key: Entity<Editor>,
+    adding: bool,
+    busy: bool,
+    error: Option<SharedString>,
+    quota: std::cell::RefCell<Option<AnyView>>,
+}
+
+impl AccountForm {
+    fn new(
+        id: LanguageModelProviderId,
+        window: &mut Window,
+        cx: &mut Context<SettingsWindow>,
+    ) -> Self {
+        let nickname = profiles::nickname(&id, cx);
+        Self {
+            id,
+            nickname: new_input("Work or Personal", nickname.as_deref(), false, window, cx),
+            key: new_input("API key", None, true, window, cx),
+            adding: false,
+            busy: false,
+            error: None,
+            quota: Default::default(),
+        }
+    }
+
+    fn render(
+        &self,
+        provider: &Arc<dyn LanguageModelProvider>,
+        cx: &mut Context<SettingsWindow>,
+    ) -> AnyElement {
+        let connected = provider.is_authenticated(cx);
+        let chat = profiles::service(&self.id, cx).as_deref() == Some("openai-subscribed");
+        let removable = profiles::nickname(&self.id, cx).is_some() || (chat && connected);
+        v_flex()
+            .gap_2()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .child(
+                        Label::new(if self.adding {
+                            "New account"
+                        } else if connected {
+                            "Connected"
+                        } else {
+                            "Not connected"
+                        })
+                        .color(if connected && !self.adding {
+                            Color::Success
+                        } else {
+                            Color::Muted
+                        }),
+                    )
+                    .when(!chat || self.adding, |row| {
+                        row.child(
+                            Button::new(
+                                "account-mode",
+                                if self.adding {
+                                    "Cancel"
+                                } else {
+                                    "+ Add account"
+                                },
+                            )
+                            .style(ButtonStyle::Outlined)
+                            .disabled(self.busy)
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    if chat {
+                                        this.pop_sub_page(window, cx);
+                                        return;
+                                    }
+                                    if let Some(form) = this.account_form.as_mut() {
+                                        form.adding = !form.adding;
+                                        form.error = None;
+                                        let initial = if form.adding {
+                                            None
+                                        } else {
+                                            profiles::nickname(&form.id, cx)
+                                        };
+                                        form.nickname = new_input(
+                                            "Work or Personal",
+                                            initial.as_deref(),
+                                            false,
+                                            window,
+                                            cx,
+                                        );
+                                        cx.notify();
+                                    }
+                                },
+                            )),
+                        )
+                    }),
+            )
+            .child(render_form_field(
+                "Nickname",
+                if self.adding {
+                    "Create a separate account, then connect it below."
+                } else {
+                    "Shown in Accounts and next to the model. Up to 40 characters."
+                },
+                &self.nickname,
+                cx,
+            ))
+            .child(
+                h_flex().justify_end().child(
+                    Button::new(
+                        "account-save",
+                        if self.adding {
+                            "Create account"
+                        } else {
+                            "Save nickname"
+                        },
+                    )
+                    .style(ButtonStyle::Filled)
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|this, _, window, cx| Self::save(this, window, cx))),
+                ),
+            )
+            .when(
+                !self.adding && profiles::extra_api(&self.id, cx),
+                |column| {
+                    column
+                        .when(!connected, |column| {
+                            column.child(render_form_field(
+                                "API key",
+                                "Stored separately in the system keychain.",
+                                &self.key,
+                                cx,
+                            ))
+                        })
+                        .child(
+                            h_flex().justify_end().child(
+                                Button::new(
+                                    "account-key",
+                                    if connected { "Reset key" } else { "Save key" },
+                                )
+                                .style(ButtonStyle::Outlined)
+                                .disabled(self.busy)
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        Self::save_key(this, connected, window, cx)
+                                    },
+                                )),
+                            ),
+                        )
+                },
+            )
+            .when(removable && !self.adding, |column| {
+                let name = provider.name().0;
+                column.child(
+                    h_flex().justify_end().child(
+                        Button::new("remove-account", "Remove account")
+                            .style(ButtonStyle::Outlined)
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                Self::remove(this, &name, window, cx);
+                            })),
+                    ),
+                )
+            })
+            .when_some(self.error.clone(), |column, error| {
+                column.child(Label::new(error).color(Color::Error))
+            })
+            .child(Divider::horizontal().color(DividerColor::BorderFaded))
+            .into_any_element()
+    }
+
+    fn remove(
+        this: &mut SettingsWindow,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<SettingsWindow>,
+    ) {
+        let Some(form) = this.account_form.as_mut() else {
+            return;
+        };
+        if form.busy || form.adding {
+            return;
+        }
+        let id = form.id.clone();
+        let editor = form.nickname.entity_id();
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            &format!("Remove {name} from this device?"),
+            Some("This removes the local profile and its saved sign-in or API key. Your online account and chat history are kept."),
+            &["Remove", "Cancel"],
+            cx,
+        );
+        form.busy = true;
+        form.error = None;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let confirmed = answer.await == Ok(0);
+            let result = if confirmed {
+                cx.update(|_, cx| profiles::remove(id.clone(), cx))?.await
+            } else {
+                Ok(())
+            };
+            cx.update(|window, cx| {
+                this.update(cx, |this, cx| {
+                    if confirmed && result.is_ok() {
+                        this.provider_configuration_views.remove(&id);
+                    }
+                    let Some(form) = this
+                        .account_form
+                        .as_mut()
+                        .filter(|form| form.nickname.entity_id() == editor)
+                    else {
+                        return;
+                    };
+                    form.busy = false;
+                    match result {
+                        Ok(()) if confirmed => {
+                            this.configuring_provider = None;
+                            this.pop_sub_page(window, cx);
+                        }
+                        Ok(()) => {}
+                        Err(error) => form.error = Some(format!("{error:#}").into()),
+                    }
+                    cx.notify();
+                })
+            })??;
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn save(this: &mut SettingsWindow, window: &mut Window, cx: &mut Context<SettingsWindow>) {
+        let Some(form) = this.account_form.as_mut() else {
+            return;
+        };
+        if form.busy {
+            return;
+        }
+        form.busy = true;
+        form.error = None;
+        let id = form.id.clone();
+        let task = profiles::save(id.clone(), form.nickname.read(cx).text(cx), form.adding, cx);
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            cx.update(|window, cx| {
+                this.update(cx, |this, cx| {
+                    let Some(form) = this.account_form.as_mut().filter(|form| form.id == id) else {
+                        return;
+                    };
+                    form.busy = false;
+                    match result {
+                        Ok(target) => {
+                            this.pop_sub_page(window, cx);
+                            open_provider_configuration(this, target, window, cx);
+                        }
+                        Err(error) => {
+                            form.error = Some(error.to_string().into());
+                            cx.notify();
+                        }
+                    }
+                })
+            })??;
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn save_key(
+        this: &mut SettingsWindow,
+        reset: bool,
+        window: &mut Window,
+        cx: &mut Context<SettingsWindow>,
+    ) {
+        let Some(form) = this.account_form.as_mut() else {
+            return;
+        };
+        if form.busy {
+            return;
+        }
+        let id = form.id.clone();
+        let Some(provider) = LanguageModelRegistry::read_global(cx).provider(&id) else {
+            return;
+        };
+        let key = if reset {
+            None
+        } else {
+            let key = form.key.read(cx).text(cx).trim().to_owned();
+            if key.is_empty() {
+                form.error = Some("Enter an API key.".into());
+                cx.notify();
+                return;
+            }
+            Some(key)
+        };
+        form.error = None;
+        form.busy = true;
+        let task = provider.set_api_key(key, cx);
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            cx.update(|window, cx| {
+                this.update(cx, |this, cx| {
+                    let Some(form) = this.account_form.as_mut().filter(|form| form.id == id) else {
+                        return;
+                    };
+                    form.busy = false;
+                    form.quota.replace(None);
+                    match result {
+                        Ok(()) => form.key = new_input("API key", None, true, window, cx),
+                        Err(error) => {
+                            form.error =
+                                Some(format!("Could not update the API key: {error}").into())
+                        }
+                    }
+                    cx.notify();
+                })
+            })??;
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+}
+
 fn open_provider_configuration(
     settings_window: &mut SettingsWindow,
     provider_id: LanguageModelProviderId,
     window: &mut Window,
     cx: &mut Context<SettingsWindow>,
 ) {
-    let title = LanguageModelRegistry::read_global(cx)
-        .provider(&provider_id)
-        .map(|provider| provider.name().0)
-        .unwrap_or_else(|| provider_id.0.clone());
+    open_account_page(settings_window, provider_id, false, window, cx);
+}
 
+fn open_account_page(
+    settings_window: &mut SettingsWindow,
+    provider_id: LanguageModelProviderId,
+    adding: bool,
+    window: &mut Window,
+    cx: &mut Context<SettingsWindow>,
+) {
+    let title = if adding {
+        "Add ChatGPT account".into()
+    } else {
+        LanguageModelRegistry::read_global(cx)
+            .provider(&provider_id)
+            .map(|provider| provider.name().0)
+            .unwrap_or_else(|| provider_id.0.clone())
+    };
+
+    settings_window.account_form = profiles::service(&provider_id, cx)
+        .map(|_| AccountForm::new(provider_id.clone(), window, cx));
     settings_window.configuring_provider = Some(provider_id);
 
     settings_window.push_dynamic_sub_page(
@@ -468,20 +898,6 @@ fn render_provider_config_sub_page(
         return div().into_any_element();
     };
 
-    let Some(create_view) =
-        provider
-            .settings_view(cx)
-            .and_then(|settings_view| match settings_view {
-                ProviderSettingsView::Inline(settings) => Some(settings.create_view),
-                ProviderSettingsView::SubPage(settings) => Some(settings.create_view),
-                ProviderSettingsView::ApiKey(_) => None,
-            })
-    else {
-        return div().into_any_element();
-    };
-    let view =
-        get_or_create_configuration_view(settings_window, &provider_id, create_view, window, cx);
-
     v_flex()
         .id("provider-config-sub-page")
         .size_full()
@@ -490,7 +906,12 @@ fn render_provider_config_sub_page(
         .pb_16()
         .track_scroll(scroll_handle)
         .overflow_y_scroll()
-        .child(view)
+        .child(render_provider_section(
+            settings_window,
+            &provider,
+            window,
+            cx,
+        ))
         .into_any_element()
 }
 
@@ -1205,7 +1626,8 @@ fn validate_llm_provider_form(
         return Err("Provider Name cannot be empty".into());
     }
 
-    if matches!(provider_name.as_str(), "zed.dev" | "vncheater")
+    if provider_name.starts_with("focus-account-")
+        || matches!(provider_name.as_str(), "zed.dev" | "vncheater")
         || LanguageModelRegistry::read_global(cx)
             .providers()
             .iter()

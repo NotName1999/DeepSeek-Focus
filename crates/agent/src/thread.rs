@@ -4615,6 +4615,9 @@ impl Thread {
     }
 
     fn enabled_tools(&self, cx: &App) -> BTreeMap<SharedString, Arc<dyn AnyAgentTool>> {
+        if self.project.read(cx).visible_worktrees(cx).next().is_none() {
+            return BTreeMap::new();
+        }
         let Some(model) = self.model() else {
             return BTreeMap::new();
         };

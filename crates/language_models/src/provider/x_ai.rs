@@ -36,6 +36,7 @@ pub struct XAiSettings {
 pub struct XAiLanguageModelProvider {
     http_client: Arc<dyn HttpClient>,
     state: Entity<State>,
+    limits: super::quota::Limits,
     request_limiters: ModelRateLimiters,
 }
 
@@ -74,6 +75,12 @@ impl State {
 }
 
 impl XAiLanguageModelProvider {
+    pub(crate) fn use_account_key(&self, variable: language_model::EnvVar, cx: &mut App) {
+        self.state.update(cx, |state, cx| {
+            state.api_key_state = language_model::ApiKeyState::new(Self::api_url(cx), variable);
+        });
+    }
+
     pub fn new(
         http_client: Arc<dyn HttpClient>,
         credentials_provider: Arc<dyn CredentialsProvider>,
@@ -101,6 +108,7 @@ impl XAiLanguageModelProvider {
         Self {
             http_client,
             state,
+            limits: super::quota::Limits::default(),
             request_limiters: ModelRateLimiters::default(),
         }
     }
@@ -170,6 +178,9 @@ impl XAiLanguageModelProvider {
                 .clone();
             (state.api_key_state.key(&api_url), api_url, extra_headers)
         });
+        let http_client = self
+            .limits
+            .track(http_client, &request.model, api_key.as_ref());
 
         let future = request_limiter.stream(async move {
             let provider = PROVIDER_NAME;
@@ -240,6 +251,38 @@ impl LanguageModelProvider for XAiLanguageModelProvider {
 
     fn provided_models(&self, cx: &App) -> Vec<LanguageModel> {
         self.x_ai_models(cx).values().map(language_model).collect()
+    }
+
+    fn supports_quota(&self, _: &App) -> bool {
+        true
+    }
+
+    fn quota_fraction_left(
+        &self,
+        model: &language_model::LanguageModelId,
+        cx: &mut App,
+    ) -> Option<f32> {
+        if !self.is_authenticated(cx) {
+            return None;
+        }
+        let state = self.state.read(cx);
+        let key = state.api_key_state.key(&Self::api_url(cx))?;
+        self.limits.fraction_left(model.0.as_str(), Some(&key))
+    }
+
+    fn quota_view(
+        &self,
+        model: &language_model::LanguageModelId,
+        cx: &mut App,
+    ) -> Option<gpui::AnyView> {
+        let state = self.state.read(cx);
+        let key = state.api_key_state.key(&Self::api_url(cx))?;
+        Some(self.limits.view_with_dashboard(
+            model.0.as_str(),
+            Some(key),
+            Some("https://console.x.ai/"),
+            cx,
+        ))
     }
 
     fn is_authenticated(&self, cx: &App) -> bool {

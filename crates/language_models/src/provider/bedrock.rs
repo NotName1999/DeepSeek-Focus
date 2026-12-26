@@ -1147,6 +1147,22 @@ impl LanguageModelProvider for BedrockLanguageModelProvider {
             .collect()
     }
 
+    fn supports_quota(&self, _: &App) -> bool {
+        true
+    }
+
+    fn quota_view(
+        &self,
+        _model: &language_model::LanguageModelId,
+        cx: &mut App,
+    ) -> Option<gpui::AnyView> {
+        Some(super::quota::dashboard(
+            "Amazon Bedrock service quotas",
+            "https://console.aws.amazon.com/servicequotas/home/services/bedrock/quotas",
+            cx,
+        ))
+    }
+
     fn is_authenticated(&self, cx: &App) -> bool {
         self.state.read(cx).is_authenticated()
     }

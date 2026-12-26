@@ -42,6 +42,7 @@ pub struct MistralSettings {
 pub struct MistralLanguageModelProvider {
     http_client: Arc<dyn HttpClient>,
     pub state: Entity<State>,
+    limits: super::quota::Limits,
     request_limiters: ModelRateLimiters,
 }
 
@@ -84,6 +85,12 @@ struct GlobalMistralLanguageModelProvider(Arc<MistralLanguageModelProvider>);
 impl Global for GlobalMistralLanguageModelProvider {}
 
 impl MistralLanguageModelProvider {
+    pub(crate) fn use_account_key(&self, variable: language_model::EnvVar, cx: &mut App) {
+        self.state.update(cx, |state, cx| {
+            state.api_key_state = language_model::ApiKeyState::new(Self::api_url(cx), variable);
+        });
+    }
+
     pub fn global(
         http_client: Arc<dyn HttpClient>,
         credentials_provider: Arc<dyn CredentialsProvider>,
@@ -92,6 +99,16 @@ impl MistralLanguageModelProvider {
         if let Some(this) = cx.try_global::<GlobalMistralLanguageModelProvider>() {
             return this.0.clone();
         }
+        let this = Self::independent(http_client, credentials_provider, cx);
+        cx.set_global(GlobalMistralLanguageModelProvider(this.clone()));
+        this
+    }
+
+    pub(crate) fn independent(
+        http_client: Arc<dyn HttpClient>,
+        credentials_provider: Arc<dyn CredentialsProvider>,
+        cx: &mut App,
+    ) -> Arc<Self> {
         let state = cx.new(|cx| {
             cx.observe_global::<SettingsStore>(|this: &mut State, cx| {
                 let credentials_provider = this.credentials_provider.clone();
@@ -111,13 +128,12 @@ impl MistralLanguageModelProvider {
             }
         });
 
-        let this = Arc::new(Self {
+        Arc::new(Self {
             http_client,
             state,
+            limits: super::quota::Limits::default(),
             request_limiters: ModelRateLimiters::default(),
-        });
-        cx.set_global(GlobalMistralLanguageModelProvider(this));
-        cx.global::<GlobalMistralLanguageModelProvider>().0.clone()
+        })
     }
 
     /// Every model this provider offers, keyed by id: the built-in models,
@@ -180,6 +196,9 @@ impl MistralLanguageModelProvider {
                 .clone();
             (state.api_key_state.key(&api_url), api_url, extra_headers)
         });
+        let http_client = self
+            .limits
+            .track(http_client, &request.model, api_key.as_ref());
 
         let future = request_limiter.stream(async move {
             let Some(api_key) = api_key else {
@@ -254,6 +273,38 @@ impl LanguageModelProvider for MistralLanguageModelProvider {
             .values()
             .map(language_model)
             .collect()
+    }
+
+    fn supports_quota(&self, _: &App) -> bool {
+        true
+    }
+
+    fn quota_fraction_left(
+        &self,
+        model: &language_model::LanguageModelId,
+        cx: &mut App,
+    ) -> Option<f32> {
+        if !self.is_authenticated(cx) {
+            return None;
+        }
+        let state = self.state.read(cx);
+        let key = state.api_key_state.key(&Self::api_url(cx))?;
+        self.limits.fraction_left(model.0.as_str(), Some(&key))
+    }
+
+    fn quota_view(
+        &self,
+        model: &language_model::LanguageModelId,
+        cx: &mut App,
+    ) -> Option<gpui::AnyView> {
+        let state = self.state.read(cx);
+        let key = state.api_key_state.key(&Self::api_url(cx))?;
+        Some(self.limits.view_with_dashboard(
+            model.0.as_str(),
+            Some(key),
+            Some("https://console.mistral.ai/"),
+            cx,
+        ))
     }
 
     fn is_authenticated(&self, cx: &App) -> bool {

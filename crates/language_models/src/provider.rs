@@ -20,6 +20,7 @@ pub mod open_router;
 pub mod openai_subscribed;
 pub mod opencode;
 
+mod quota;
 pub mod vercel_ai_gateway;
 pub mod vnc;
 pub mod x_ai;

@@ -549,6 +549,12 @@ pub trait LanguageModelProvider: LanguageModelClient {
     fn authenticate(&self, cx: &mut App) -> Task<Result<(), AuthenticateError>>;
     fn refresh_models(&self, _cx: &mut App) {}
     fn set_context_mode(&self, _model: &LanguageModelId, _mode: ContextMode, _cx: &mut App) {}
+    fn supports_quota(&self, _cx: &App) -> bool {
+        false
+    }
+    fn quota_fraction_left(&self, _model: &LanguageModelId, _cx: &mut App) -> Option<f32> {
+        None
+    }
     fn quota_view(&self, _model: &LanguageModelId, _cx: &mut App) -> Option<gpui::AnyView> {
         None
     }
@@ -703,7 +709,7 @@ impl LanguageModelCostInfo {
     pub fn to_shared_string(&self) -> SharedString {
         match self {
             LanguageModelCostInfo::RequestCost { cost_per_request } => {
-                let cost_str = format!("{}×", Self::cost_value_to_string(cost_per_request));
+                let cost_str = format!("{}Ã—", Self::cost_value_to_string(cost_per_request));
                 SharedString::from(cost_str)
             }
             LanguageModelCostInfo::TokenCost {

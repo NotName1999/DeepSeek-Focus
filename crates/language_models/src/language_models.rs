@@ -8,6 +8,7 @@ use gpui::{App, Context, Entity};
 use language_model::{LanguageModelProviderId, LanguageModelRegistry};
 use provider::deepseek::DeepSeekLanguageModelProvider;
 
+pub mod accounts;
 pub mod provider;
 mod settings;
 
@@ -33,6 +34,7 @@ pub use crate::settings::*;
 
 pub fn init(_user_store: Entity<UserStore>, client: Arc<Client>, cx: &mut App) {
     language_model::set_credentials_read_gate::<SettingsStore>(ai_disabled, cx);
+    accounts::init(client.clone(), cx);
     let credentials_provider = client.credentials_provider();
     let registry = LanguageModelRegistry::global(cx);
     registry.update(cx, |registry, cx| {
@@ -121,7 +123,13 @@ impl CompatibleProviders {
                 providers.insert(id.clone(), CompatibleProviderKind::Anthropic);
             }
         }
-        providers.retain(|id, _| !matches!(id.as_ref(), "vncheater" | "zed.dev"));
+        providers.retain(|id, _| {
+            !matches!(
+                id.as_ref(),
+                "vncheater" | "zed.dev" | "openai-subscribed" | "openai-subscribed-2"
+            )
+        });
+        providers.retain(|id, _| !id.starts_with("focus-account-"));
         Self(providers)
     }
 }
@@ -143,7 +151,8 @@ fn register_compatible_providers(
     for (provider_id, kind) in &new.0 {
         if old.0.get(provider_id) != Some(kind) {
             match kind {
-                CompatibleProviderKind::OpenAi => registry.register_provider(
+                CompatibleProviderKind::OpenAi => accounts::register(
+                    registry,
                     Arc::new(OpenAiCompatibleLanguageModelProvider::new(
                         provider_id.clone(),
                         client.http_client(),
@@ -152,7 +161,8 @@ fn register_compatible_providers(
                     )),
                     cx,
                 ),
-                CompatibleProviderKind::Anthropic => registry.register_provider(
+                CompatibleProviderKind::Anthropic => accounts::register(
+                    registry,
                     Arc::new(AnthropicCompatibleLanguageModelProvider::new(
                         provider_id.clone(),
                         client.http_client(),
@@ -164,6 +174,7 @@ fn register_compatible_providers(
             }
         }
     }
+    accounts::restore(registry, cx);
 }
 
 fn register_language_model_providers(
@@ -183,7 +194,8 @@ fn register_language_model_providers(
         ),
         cx,
     );
-    registry.register_provider(
+    accounts::register(
+        registry,
         Arc::new(AnthropicLanguageModelProvider::new(
             client.http_client(),
             credentials_provider.clone(),
@@ -191,7 +203,8 @@ fn register_language_model_providers(
         )),
         cx,
     );
-    registry.register_provider(
+    accounts::register(
+        registry,
         Arc::new(OpenAiLanguageModelProvider::new(
             client.http_client(),
             credentials_provider.clone(),
@@ -223,7 +236,8 @@ fn register_language_model_providers(
         )),
         cx,
     );
-    registry.register_provider(
+    accounts::register(
+        registry,
         Arc::new(DeepSeekLanguageModelProvider::new(
             client.http_client(),
             credentials_provider.clone(),
@@ -231,7 +245,8 @@ fn register_language_model_providers(
         )),
         cx,
     );
-    registry.register_provider(
+    accounts::register(
+        registry,
         Arc::new(GoogleLanguageModelProvider::new(
             client.http_client(),
             credentials_provider.clone(),
@@ -239,7 +254,8 @@ fn register_language_model_providers(
         )),
         cx,
     );
-    registry.register_provider(
+    accounts::register(
+        registry,
         MistralLanguageModelProvider::global(
             client.http_client(),
             credentials_provider.clone(),
@@ -255,7 +271,8 @@ fn register_language_model_providers(
         )),
         cx,
     );
-    registry.register_provider(
+    accounts::register(
+        registry,
         Arc::new(OpenRouterLanguageModelProvider::new(
             client.http_client(),
             credentials_provider.clone(),
@@ -263,7 +280,8 @@ fn register_language_model_providers(
         )),
         cx,
     );
-    registry.register_provider(
+    accounts::register(
+        registry,
         Arc::new(VercelAiGatewayLanguageModelProvider::new(
             client.http_client(),
             credentials_provider.clone(),
@@ -271,7 +289,8 @@ fn register_language_model_providers(
         )),
         cx,
     );
-    registry.register_provider(
+    accounts::register(
+        registry,
         Arc::new(XAiLanguageModelProvider::new(
             client.http_client(),
             credentials_provider.clone(),
@@ -287,7 +306,8 @@ fn register_language_model_providers(
         )),
         cx,
     );
-    registry.register_provider(
+    accounts::register(
+        registry,
         Arc::new(OpenCodeLanguageModelProvider::new(
             client.http_client(),
             credentials_provider.clone(),
@@ -296,14 +316,11 @@ fn register_language_model_providers(
         cx,
     );
     registry.register_provider(Arc::new(CopilotChatLanguageModelProvider::new(cx)), cx);
-    registry.register_provider(
-        Arc::new(OpenAiSubscribedProvider::new(
-            client.http_client(),
-            credentials_provider,
-            cx,
-        )),
-        cx,
-    );
+    let chat =
+        OpenAiSubscribedProvider::new(client.http_client(), credentials_provider.clone(), cx);
+    let legacy = chat.legacy_secondary(client.http_client(), credentials_provider, cx);
+    accounts::register_chat(registry, chat, cx);
+    accounts::restore_legacy_chat(registry, legacy, cx);
 }
 
 #[cfg(test)]
@@ -409,6 +426,57 @@ mod tests {
             .filter(|provider| provider.id().0.as_ref() == id)
             .map(|provider| provider.icon())
             .collect()
+    }
+
+    #[gpui::test]
+    async fn chat_account_removal_preserves_other_profiles(cx: &mut gpui::TestAppContext) {
+        let primary = LanguageModelProviderId::new("openai-subscribed");
+        let secondary = LanguageModelProviderId::new("openai-subscribed-2");
+        let client = cx.update(|cx| {
+            cx.set_global(zed_credentials_provider::ZedCredentialsProvider(Arc::new(
+                FakeCredentialsProvider,
+            )));
+            let (client, credentials) = init_test(cx);
+            LanguageModelRegistry::test(cx);
+            accounts::init(client.clone(), cx);
+            let chat = OpenAiSubscribedProvider::new(client.http_client(), credentials.clone(), cx);
+            let legacy = chat.legacy_secondary(client.http_client(), credentials, cx);
+            LanguageModelRegistry::global(cx).update(cx, |registry, cx| {
+                accounts::register_chat(registry, chat, cx);
+                accounts::restore_legacy_chat(registry, legacy, cx);
+            });
+            client
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let registry = LanguageModelRegistry::read_global(cx);
+            assert!(registry.provider(&secondary).is_none());
+            assert!(
+                registry
+                    .provider(&primary)
+                    .is_some_and(|provider| provider.provided_models(cx).is_empty())
+            );
+        });
+        let first = cx
+            .update(|cx| accounts::save(primary.clone(), "Work".into(), true, cx))
+            .await
+            .expect("create work profile");
+        let second = cx
+            .update(|cx| accounts::save(primary.clone(), "Home".into(), true, cx))
+            .await
+            .expect("create home profile");
+        cx.run_until_parked();
+        cx.update(|cx| accounts::remove(first.clone(), cx))
+            .await
+            .expect("remove work profile");
+        cx.update(|cx| {
+            let registry = LanguageModelRegistry::read_global(cx);
+            assert!(registry.provider(&first).is_none());
+            assert!(registry.provider(&second).is_some());
+            accounts::init(client, cx);
+            assert_eq!(accounts::nickname(&first, cx), None);
+            assert_eq!(accounts::nickname(&second, cx).as_deref(), Some("Home"));
+        });
     }
 
     #[gpui::test]

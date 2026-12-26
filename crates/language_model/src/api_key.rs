@@ -3,7 +3,6 @@ use credentials_provider::CredentialsProvider;
 use env_var::EnvVar;
 use futures::{FutureExt, channel::oneshot, future};
 use gpui::{App, AppContext, AsyncApp, Context, Global, SharedString, Subscription, Task};
-use gpui_util::ResultExt as _;
 use std::{
     fmt::{Display, Formatter},
     sync::Arc,
@@ -156,10 +155,9 @@ impl ApiKeyState {
             if let Some(key) = &key {
                 provider
                     .write_credentials(&url, "Bearer", key.as_bytes(), cx)
-                    .await
-                    .log_err();
+                    .await?;
             } else {
-                provider.delete_credentials(&url, cx).await.log_err();
+                provider.delete_credentials(&url, cx).await?;
             }
             ent.update(cx, |ent, cx| {
                 let key_state = get_this(ent);

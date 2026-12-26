@@ -4,7 +4,7 @@ use agent_settings::AgentSettings;
 use collections::{HashMap, HashSet, IndexMap};
 use fuzzy::{StringMatch, StringMatchCandidate, match_strings};
 use gpui::{
-    Action, Anchor, AnyElement, App, BackgroundExecutor, DismissEvent, Entity, FocusHandle,
+    Anchor, AnyElement, App, BackgroundExecutor, DismissEvent, Entity, FocusHandle,
     ForegroundExecutor, Point, Subscription, Task,
 };
 use language_model::{
@@ -16,7 +16,6 @@ use picker::popover_menu::PickerPopoverMenu;
 use picker::{Picker, PickerDelegate};
 use settings::Settings;
 use ui::{PopoverMenuHandle, Tooltip, prelude::*};
-use zed_actions::agent::OpenSettings;
 
 mod favorite_models;
 mod model_selector_components;
@@ -538,6 +537,7 @@ impl PickerDelegate for LanguageModelPickerDelegate {
 
                 Some(
                     ModelSelectorListItem::new(ix, model_info.model.name().0)
+                        .provider(Some(model_info.model.provider_name().0))
                         .map(|this| match &model_info.icon {
                             IconOrSvg::Icon(icon_name) => this.icon(*icon_name),
                             IconOrSvg::Svg(icon_path) => this.icon_path(icon_path.clone()),
@@ -566,7 +566,7 @@ impl PickerDelegate for LanguageModelPickerDelegate {
             return None;
         }
 
-        Some(ModelSelectorFooter::new(OpenSettings.boxed_clone(), focus_handle).into_any_element())
+        Some(ModelSelectorFooter::new(focus_handle).into_any_element())
     }
 }
 
@@ -612,10 +612,11 @@ impl LanguageModelSelector {
 impl Render for LanguageModelSelector {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let model = self.picker.read(cx).delegate.active_model(cx);
-        let model_name = model
-            .as_ref()
-            .map(|model| model.name().0)
-            .unwrap_or_else(|| SharedString::from("Select a Model"));
+        let model_name = model.as_ref().map(|model| {
+            SharedString::from(format!("{} · {}", model.name().0, model.provider_name().0))
+        });
+        let tooltip_model = model_name.clone();
+        let model_name = model_name.unwrap_or_else(|| SharedString::from("Select a Model"));
 
         let provider_icon = model.as_ref().and_then(|model| {
             LanguageModelRegistry::read_global(cx)
@@ -634,6 +635,7 @@ impl Render for LanguageModelSelector {
         let tooltip = Tooltip::element({
             move |_window, _cx| {
                 ModelSelectorTooltip::new()
+                    .model(tooltip_model.clone())
                     .show_cycle_row(show_cycle_row)
                     .into_any_element()
             }
@@ -642,6 +644,7 @@ impl Render for LanguageModelSelector {
         PickerPopoverMenu::new(
             self.picker.clone(),
             Button::new("active-model", model_name)
+                .truncate(true)
                 .label_size(LabelSize::Small)
                 .color(color)
                 .when_some(provider_icon, |button, icon| {
